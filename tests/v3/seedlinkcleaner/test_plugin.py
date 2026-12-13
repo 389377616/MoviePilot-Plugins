@@ -469,6 +469,17 @@ def test_extract_site_from_tags_prefers_site_list_then_brush_suffix() -> None:
     assert extract_site_from_tags(["自定义刷流-X"], [], "刷流") == ""
 
 
+def test_page_lists_monitored_brush_seeds() -> None:
+    """详情页应列出监控中的刷流种子基础信息。"""
+    plugin = SeedLinkCleaner()
+    plugin._stub_data = {"watch_states": {"qbit": {
+        "h1": {"title": "Movie【M-Team】2024", "tags": ["刷流-聆音"], "state": "uploading"},
+    }}}
+    plugin._enabled = True
+    page = plugin.get_page()
+    assert any("监控中的刷流种子" in str(item.get("text", "")) for item in page)
+
+
 def main() -> int:
     """以普通脚本方式运行全部测试。"""
     tests = [

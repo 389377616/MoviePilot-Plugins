@@ -203,7 +203,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.6.0"
+    plugin_version = "1.7.0"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -562,10 +562,50 @@ class SeedLinkCleaner(_PluginBase):
             {
                 "component": "VAlert",
                 "props": {"type": "info" if self._dry_run else "success", "variant": "tonal",
-                          "text": f"当前模式：{mode_text}。刷流种子消失后，命中「辅种标签 + 标题匹配」的辅种种子会被记录"
+                          "text": f"当前模式：{mode_text}。刷流种子消失后，命中「辅种关键词 + 标题匹配」的辅种种子会被记录"
                                   f"{'并删除' if not self._dry_run else '待确认后删除'}。"},
             }
         )
+        # 监控中的刷流种子列表：当前在下载器里被盯着的刷流种子基础信息
+        watch_states = self.__load_watch_states()
+        brush_rows: List[dict] = []
+        for downloader, hashes in watch_states.items():
+            if not isinstance(hashes, dict):
+                continue
+            for info_hash, record in hashes.items():
+                if not isinstance(record, dict):
+                    continue
+                brush_rows.append({
+                    "component": "tr",
+                    "content": [
+                        {"component": "td", "text": str(record.get("title") or "")[:40]},
+                        {"component": "td",
+                         "text": extract_site_from_tags(
+                             record.get("tags") or [], [], self._brush_keyword
+                         ) or extract_site(str(record.get("title") or ""))},
+                        {"component": "td", "text": "、".join(record.get("tags") or [])[:30]},
+                        {"component": "td", "text": str(downloader)},
+                    ],
+                })
+        if brush_rows:
+            content.append(
+                {
+                    "component": "VCard",
+                    "props": {"variant": "tonal", "class": "mt-3"},
+                    "content": [
+                        {"component": "VCardTitle",
+                         "text": f"监控中的刷流种子（{len(brush_rows)} 个，显示前 50）"},
+                        {"component": "VTable", "props": {"density": "compact", "hover": True},
+                         "content": [
+                             {"component": "thead",
+                              "content": [{"component": "tr",
+                                          "content": [{"component": "th", "text": text}
+                                                      for text in ("刷流种子", "站点", "标签", "下载器")]}]},
+                             {"component": "tbody", "content": brush_rows[:50]},
+                         ]},
+                    ],
+                }
+            )
         if not events:
             content.append(
                 {"component": "VAlert",
