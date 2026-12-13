@@ -392,6 +392,8 @@ def test_scan_warns_when_brush_tag_mismatch_on_baseline() -> None:
 
 def test_onlyonce_schedules_run_and_resets_toggle() -> None:
     """勾选立即运行一次保存后：提交一次性任务且配置里的开关复位为关。"""
+    _Scheduler.submitted.clear()
+    _Scheduler.removed.clear()
     brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
     plugin = SeedLinkCleaner()
     plugin._stub_data = {}
@@ -420,6 +422,8 @@ def test_reset_clears_runtime_data_and_resets_toggle() -> None:
 
 def test_onlyonce_and_reset_together_clear_first_then_scan() -> None:
     """两个开关同时开启：先清空数据，再安排延迟扫描（扫描一定发生在清空之后）。"""
+    _Scheduler.submitted.clear()
+    _Scheduler.removed.clear()
     plugin = SeedLinkCleaner()
     plugin._stub_data = {"watch_states": {"qbit": {}}, "link_map": {"x": {}},
                          "events": [{"a": 1}], "cross_count": 5}
