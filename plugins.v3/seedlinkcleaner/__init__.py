@@ -178,8 +178,8 @@ class SeedLinkCleaner(_PluginBase):
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
     plugin_version = "1.0.0"
-    plugin_author = "your-name"
-    author_url = "https://github.com/your-name"
+    plugin_author = "389377616"
+    author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
     plugin_order = 22
     auth_level = 2
