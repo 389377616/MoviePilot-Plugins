@@ -496,7 +496,7 @@ def test_page_lists_monitored_seeds_with_cross_children() -> None:
     texts = list(_collect(page))
     assert any("监控中的种子" in text for text in texts)
     assert any("Movie【M-Team】2024" in text for text in texts)
-    assert any("⊔ 辅种 Movie 2024" in text for text in texts)
+    assert any("Movie 2024" in text for text in texts)
 
     def _find_indent(items):
         for item in items:
@@ -511,6 +511,20 @@ def test_page_lists_monitored_seeds_with_cross_children() -> None:
         return False
 
     assert _find_indent(page)
+
+    def _has_warning_color(items):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            props = item.get("props")
+            if isinstance(props, dict) and "text-warning" in str(props.get("class", "")):
+                return True
+            for key in ("content",):
+                if isinstance(item.get(key), list) and _has_warning_color(item[key]):
+                    return True
+        return False
+
+    assert _has_warning_color(page)
 
 
 def main() -> int:

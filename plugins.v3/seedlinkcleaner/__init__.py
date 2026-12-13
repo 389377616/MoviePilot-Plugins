@@ -203,7 +203,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.8.0"
+    plugin_version = "1.8.1"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -576,7 +576,7 @@ class SeedLinkCleaner(_PluginBase):
                         {"component": "td", "text": str(len(present))},
                     ],
                 })
-                # 该刷流种子名下的辅种种子直接列在下方，缩进 + 特殊样式区分
+                # 该刷流种子名下的辅种种子直接列在下方，缩进 + 文字颜色区分
                 site_names = self.__site_names()
                 for item in present:
                     cross_title = str(item.get("title") or "")
@@ -585,16 +585,16 @@ class SeedLinkCleaner(_PluginBase):
                     ) or extract_site(cross_title)
                     rows.append({
                         "component": "tr",
-                        "props": {"class": "ml-6 pl-4 opacity-80"},
+                        "props": {"class": "ml-6 pl-4"},
                         "content": [
                             {"component": "td",
-                             "props": {"class": "text-medium-emphasis"},
-                             "text": f"⊔ 辅种 {cross_title[:34]}"},
+                             "props": {"class": "text-warning"},
+                             "text": cross_title[:40]},
                             {"component": "td",
-                             "props": {"class": "text-medium-emphasis"},
+                             "props": {"class": "text-warning"},
                              "text": cross_site or "—"},
                             {"component": "td",
-                             "props": {"class": "text-medium-emphasis"},
+                             "props": {"class": "text-warning"},
                              "text": "1"},
                         ],
                     })
