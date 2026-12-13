@@ -477,7 +477,19 @@ def test_page_lists_monitored_brush_seeds() -> None:
     }}}
     plugin._enabled = True
     page = plugin.get_page()
-    assert any("监控中的刷流种子" in str(item.get("text", "")) for item in page)
+
+    def _collect_texts(items):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if "text" in item:
+                yield str(item["text"])
+            for key in ("content", "props"):
+                if key in item:
+                    yield from _collect_texts(item[key] if isinstance(item[key], list) else [])
+
+    assert any("监控中的刷流种子" in text for text in _collect_texts(page))
+    assert any("Movie【M-Team】2024" in text for text in _collect_texts(page))
 
 
 def main() -> int:
