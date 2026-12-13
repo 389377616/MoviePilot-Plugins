@@ -203,7 +203,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.8.1"
+    plugin_version = "1.8.2"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -571,7 +571,7 @@ class SeedLinkCleaner(_PluginBase):
                 rows.append({
                     "component": "tr",
                     "content": [
-                        {"component": "td", "text": str(record.get("title") or "")[:40]},
+                        {"component": "td", "text": str(record.get("title") or "")},
                         {"component": "td", "text": brush_site or "—"},
                         {"component": "td", "text": str(len(present))},
                     ],
@@ -589,7 +589,7 @@ class SeedLinkCleaner(_PluginBase):
                         "content": [
                             {"component": "td",
                              "props": {"class": "text-warning"},
-                             "text": cross_title[:40]},
+                             "text": cross_title},
                             {"component": "td",
                              "props": {"class": "text-warning"},
                              "text": cross_site or "—"},
