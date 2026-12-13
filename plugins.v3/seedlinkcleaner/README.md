@@ -21,7 +21,7 @@ MoviePilot V3 插件市场 → 自定义插件源 → 添加：
 https://github.com/389377616/MoviePilot-Plugins
 ```
 
-市场中出现「刷流辅种联动清理 v1.4.1」后点击安装。插件要求 MoviePilot `v3.0.0+`。
+市场中出现「刷流辅种联动清理 v1.4.2」后点击安装。插件要求 MoviePilot `v3.0.0+`。
 
 ## 工作原理
 

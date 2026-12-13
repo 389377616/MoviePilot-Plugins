@@ -437,6 +437,14 @@ def test_onlyonce_and_reset_together_clear_first_then_scan() -> None:
     assert plugin._stub_config.get("reset") is False
 
 
+def test_watched_seed_count_sums_across_downloaders() -> None:
+    """「监控刷流种子」卡片应统计跨下载器的种子总数，而不是下载器数量。"""
+    plugin = SeedLinkCleaner()
+    plugin._stub_data = {"watch_states": {"qbit": {"a": {}, "b": {}, "c": {}}, "tr": {"d": {}}}}
+    count = plugin._SeedLinkCleaner__watched_seed_count()
+    assert count == 4
+
+
 def main() -> int:
     """以普通脚本方式运行全部测试。"""
     tests = [

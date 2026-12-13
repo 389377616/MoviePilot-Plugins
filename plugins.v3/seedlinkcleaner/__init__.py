@@ -177,7 +177,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.1"
+    plugin_version = "1.4.2"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -546,7 +546,7 @@ class SeedLinkCleaner(_PluginBase):
                 "content": [
                     self.__card("今日删除刷流种子", str(today["deleted"]), "mdi-delete-outline", 6, 3),
                     self.__card("今日清理辅种种子", str(today["cleaned"]), "mdi-playlist-remove", 6, 3),
-                    self.__card("监控刷流种子", str(len(self.__load_watch_states())), "mdi-database-check", 6, 3),
+                    self.__card("监控刷流种子", str(self.__watched_seed_count()), "mdi-database-check", 6, 3),
                     self.__card("监控辅种种子", str(self.__load_cross_count()), "mdi-link-variant", 6, 3),
                 ],
             }
@@ -656,7 +656,7 @@ class SeedLinkCleaner(_PluginBase):
                 "content": [
                     self.__card("今日删除刷流种子", str(today["deleted"]), "mdi-delete-outline", 6, 3),
                     self.__card("今日清理辅种种子", str(today["cleaned"]), "mdi-playlist-remove", 6, 3),
-                    self.__card("监控刷流种子", str(len(self.__load_watch_states())), "mdi-database-check", 6, 3),
+                    self.__card("监控刷流种子", str(self.__watched_seed_count()), "mdi-database-check", 6, 3),
                 ],
             }
         ]
@@ -978,6 +978,13 @@ class SeedLinkCleaner(_PluginBase):
         """读取刷流种子差量快照。"""
         data = self.get_data("watch_states")
         return data if isinstance(data, dict) else {}
+
+    def __watched_seed_count(self) -> int:
+        """统计当前监控的刷流种子总数（跨所有下载器）。"""
+        total = 0
+        for hashes in self.__load_watch_states().values():
+            total += len(hashes) if isinstance(hashes, dict) else 0
+        return total
 
     def __load_link_map(self) -> Dict[str, Any]:
         """读取刷流种子到辅种种子的观察映射。"""
