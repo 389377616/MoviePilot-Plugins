@@ -418,6 +418,21 @@ def test_reset_clears_runtime_data_and_resets_toggle() -> None:
     assert plugin._stub_config.get("reset") is False
 
 
+def test_onlyonce_and_reset_together_clear_first_then_scan() -> None:
+    """两个开关同时开启：先清空数据，再安排延迟扫描（扫描一定发生在清空之后）。"""
+    plugin = SeedLinkCleaner()
+    plugin._stub_data = {"watch_states": {"qbit": {}}, "link_map": {"x": {}},
+                         "events": [{"a": 1}], "cross_count": 5}
+    plugin._stub_config = {}
+    plugin.init_plugin({"enabled": True, "onlyonce": True, "reset": True})
+    assert "watch_states" not in plugin._stub_data
+    assert "link_map" not in plugin._stub_data
+    assert len(_Scheduler.submitted) == 1
+    assert _Scheduler.submitted[0]["func"] == plugin.scan
+    assert plugin._stub_config.get("onlyonce") is False
+    assert plugin._stub_config.get("reset") is False
+
+
 def main() -> int:
     """以普通脚本方式运行全部测试。"""
     tests = [

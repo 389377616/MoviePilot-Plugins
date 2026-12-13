@@ -177,7 +177,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -214,12 +214,18 @@ class SeedLinkCleaner(_PluginBase):
         self._notify = bool(config.get("notify", True))
         self._onlyonce = bool(config.get("onlyonce", False))
         self._reset = bool(config.get("reset", False))
-        if self._onlyonce:
-            # 立即运行一次：交给宿主调度器延迟执行，随后把开关复位为关
-            self.__schedule_once_run(config)
-        if self._reset:
-            # 数据重置：清空扫到的全部种子记录，下次扫描重新建立基线，随后复位开关
+        if self._onlyonce and self._reset:
+            # 两个开关同时开启：先同步清空数据（数据重置），再延迟安排扫描（立即运行一次），
+            # 保证扫描一定发生在清空之后，用干净账本重建基线
             self.__reset_runtime_data(config)
+            self.__schedule_once_run(config)
+        else:
+            if self._onlyonce:
+                # 立即运行一次：交给宿主调度器延迟执行，随后把开关复位为关
+                self.__schedule_once_run(config)
+            if self._reset:
+                # 数据重置：清空扫到的全部种子记录，下次扫描重新建立基线，随后复位开关
+                self.__reset_runtime_data(config)
 
     def get_state(self) -> bool:
         """返回插件是否启用。"""
