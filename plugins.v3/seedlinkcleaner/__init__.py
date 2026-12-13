@@ -157,18 +157,18 @@ def is_complete(torrent: Any, dl_type: str) -> bool:
                      "uploading", "stalledup", "queuedup", "forcedup", "checkingup"}
 
 
-def has_brush_tag(tags: List[str], brush_tags: List[str]) -> bool:
-    """判断种子是否带刷流标签（支持「刷流」与「刷流-站点」前缀形态）。"""
-    for tag in tags:
-        for configured in brush_tags:
-            if tag == configured or tag.startswith(configured + "-"):
-                return True
-    return False
+def has_brush_tag(tags: List[str], keyword: str) -> bool:
+    """判断种子是否带刷流标签：任一标签包含刷流关键词即命中。"""
+    if not keyword:
+        return False
+    return any(keyword in tag for tag in tags)
 
 
-def has_cross_tag(tags: List[str], cross_tags: List[str]) -> bool:
-    """判断种子是否带任一辅种标签。"""
-    return any(tag in cross_tags for tag in tags)
+def has_cross_tag(tags: List[str], keyword: str) -> bool:
+    """判断种子是否带辅种标签：任一标签包含辅种关键词即命中。"""
+    if not keyword:
+        return False
+    return any(keyword in tag for tag in tags)
 
 
 class StatusData(BaseModel):
@@ -203,7 +203,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.1"
+    plugin_version = "1.6.0"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -213,9 +213,8 @@ class SeedLinkCleaner(_PluginBase):
     _enabled: bool = False
     _downloaders: List[str] = []
     _check_interval: int = 5
-    _brush_tags: str = "刷流"
-    _cross_tags: str = "辅种"
-    _name_mode: str = "normalized"
+    _brush_keyword: str = "刷流"
+    _cross_keyword: str = "辅种"
     _dry_run: bool = True
     _delete_files: bool = True
     _protect_downloading: bool = True
@@ -229,11 +228,8 @@ class SeedLinkCleaner(_PluginBase):
         self._enabled = bool(config.get("enabled"))
         self._downloaders = [str(name) for name in (config.get("downloaders") or []) if name]
         self._check_interval = self.__bounded_int(config.get("check_interval"), 5, 1, 1440)
-        self._brush_tags = [item.strip() for item in str(config.get("brush_tags") or "刷流").split(",") if item.strip()]
-        self._cross_tags = [item.strip() for item in str(config.get("cross_tags") or "辅种").split(",") if item.strip()]
-        self._name_mode = str(config.get("name_mode") or "normalized").strip().lower()
-        if self._name_mode not in NAME_MODES:
-            self._name_mode = "normalized"
+        self._brush_keyword = str(config.get("brush_keyword") or "刷流").strip()
+        self._cross_keyword = str(config.get("cross_keyword") or "辅种").strip()
         self._dry_run = bool(config.get("dry_run", True))
         self._delete_files = bool(config.get("delete_files", True))
         self._protect_downloading = bool(config.get("protect_downloading", True))
@@ -403,21 +399,6 @@ class SeedLinkCleaner(_PluginBase):
                                                "placeholder": "5"}}
                                 ],
                             },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
-                                "content": [
-                                    {"component": "VSelect",
-                                     "props": {"model": "name_mode", "label": "标题匹配模式",
-                                               "items": [
-                                                   {"title": "精确匹配", "value": "exact"},
-                                                   {"title": "标准匹配（去站点标记）", "value": "normalized"},
-                                                   {"title": "宽松匹配（包含关系）", "value": "loose"},
-                                               ],
-                                               "hint": "精确=一字不差；标准=去掉【站点】标记和分隔符后比较；宽松=一方标题包含另一方也算",
-                                               "persistentHint": True}}
-                                ],
-                            },
                         ],
                     },
                     {
@@ -473,9 +454,9 @@ class SeedLinkCleaner(_PluginBase):
                                 "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {"component": "VTextField",
-                                     "props": {"model": "brush_tags", "label": "刷流标签",
+                                     "props": {"model": "brush_keyword", "label": "刷流识别关键词",
                                                "placeholder": "刷流",
-                                               "hint": "刷流种子带的标签，逗号分隔；默认「刷流」可匹配「刷流-站点」",
+                                               "hint": "标签包含该词即识别为刷流种子；默认「刷流」可匹配「刷流-站点」等形态",
                                                "persistentHint": True}}
                                 ],
                             },
@@ -489,9 +470,9 @@ class SeedLinkCleaner(_PluginBase):
                                 "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {"component": "VTextField",
-                                     "props": {"model": "cross_tags", "label": "辅种标签",
+                                     "props": {"model": "cross_keyword", "label": "辅种识别关键词",
                                                "placeholder": "辅种",
-                                               "hint": "辅种种子带的标签，逗号分隔；默认「辅种」（IYUU 默认还会加「已整理」）",
+                                               "hint": "标签包含该词即识别为辅种种子；默认「辅种」，勿填「已整理」（订阅种子也有该标签）",
                                                "persistentHint": True}}
                                 ],
                             },
@@ -546,9 +527,8 @@ class SeedLinkCleaner(_PluginBase):
             "dry_run": True,
             "check_interval": 5,
             "downloaders": [],
-            "brush_tags": "刷流",
-            "cross_tags": "辅种",
-            "name_mode": "normalized",
+            "brush_keyword": "刷流",
+            "cross_keyword": "辅种",
             "delete_files": True,
             "protect_downloading": True,
             "notify": True,
@@ -635,7 +615,7 @@ class SeedLinkCleaner(_PluginBase):
             reverse=True,
         ):
             brush_site = extract_site_from_tags(
-                entry.get("brush_tags") or [], site_names, self._brush_tags[0] if self._brush_tags else "刷流"
+                entry.get("brush_tags") or [], site_names, "刷流"
             ) or extract_site(str(entry.get("title") or ""))
             cross_items: List[str] = []
             for downloader, items in (entry.get("cross") or {}).items():
@@ -815,9 +795,9 @@ class SeedLinkCleaner(_PluginBase):
                     "state": torrent_state_text(torrent, dl_type),
                     "complete": is_complete(torrent, dl_type),
                 }
-                if has_brush_tag(tags, self._brush_tags):
+                if has_brush_tag(tags, self._brush_keyword):
                     brush_now[info_hash] = record
-                if has_cross_tag(tags, self._cross_tags):
+                if has_cross_tag(tags, self._cross_keyword):
                     cross_now[info_hash] = record
             brush_snapshot[name] = brush_now
             cross_snapshot[name] = cross_now
@@ -830,9 +810,9 @@ class SeedLinkCleaner(_PluginBase):
                 watch_states[name] = brush_now
                 if not brush_now and downloader_tags:
                     logger.warning(
-                        f"刷流辅种联动清理：下载器 {name} 建立基线时未发现任何带刷流标签的种子，"
+                        f"刷流辅种联动清理：下载器 {name} 建立基线时未发现任何带刷流关键词的种子，"
                         f"但实际观察到以下标签：{'、'.join(sorted(downloader_tags))}。"
-                        "若站点刷流种子使用的是自定义标签，请在本插件配置的「刷流标签」中补充对应写法。"
+                        "若站点刷流种子使用的是自定义关键词，请在本插件配置的「刷流识别关键词」中补充对应写法。"
                     )
                 logger.info(f"刷流辅种联动清理：下载器 {name} 建立基线，监控刷流种子 {len(brush_now)} 个")
                 continue
@@ -865,7 +845,7 @@ class SeedLinkCleaner(_PluginBase):
                 entry["last_seen"] = time.time()
                 targets = entry.setdefault("cross", {})
                 for cross_hash, cross_record in cross_now.items():
-                    if titles_match(entry["title"], cross_record.get("title") or "", self._name_mode):
+                    if titles_match(entry["title"], cross_record.get("title") or "", "normalized"):
                         bucket = targets.setdefault(name, [])
                         if not any(
                             (item.get("hash") if isinstance(item, dict) else item) == cross_hash
@@ -880,8 +860,8 @@ class SeedLinkCleaner(_PluginBase):
         # 配置自检：刷流种子已删除但全程没见过辅种种子，辅种标签配置可能与实际不符
         if deleted_seeds and cross_seen_total == 0:
             logger.warning(
-                "刷流辅种联动清理：本轮刷流种子已删除，但未发现任何带辅种标签的种子。"
-                "若 IYUU 自动辅种种子使用的是自定义标签，请在本插件配置的「辅种标签」中补充对应写法。"
+                "刷流辅种联动清理：本轮刷流种子已删除，但未发现任何带辅种关键词的种子。"
+                "若 IYUU 自动辅种种子使用的是自定义关键词，请在本插件配置的「辅种识别关键词」中补充对应写法。"
             )
 
         # 清理观察映射：只保留仍在监控或近 30 天见过的条目
@@ -963,7 +943,7 @@ class SeedLinkCleaner(_PluginBase):
             record = (cross_snapshot.get(downloader) or {}).get(info_hash)
             if record is None:
                 return
-            if not has_cross_tag(record.get("tags") or [], self._cross_tags):
+            if not has_cross_tag(record.get("tags") or [], self._cross_keyword):
                 return
             if self._protect_downloading and not record.get("complete", False):
                 return
@@ -987,7 +967,7 @@ class SeedLinkCleaner(_PluginBase):
             for info_hash, record in cross_now.items():
                 if f"{downloader}:{info_hash}" in seen:
                     continue
-                if titles_match(seed.get("title") or "", record.get("title") or "", self._name_mode):
+                if titles_match(seed.get("title") or "", record.get("title") or "", "normalized"):
                     collect(downloader, info_hash)
 
         deleted_hashes: List[str] = []

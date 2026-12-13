@@ -230,6 +230,8 @@ def _make_plugin(downloader: str, torrents: List[_FakeTorrent], **config) -> See
         "enabled": True,
         "dry_run": config.pop("dry_run", True),
         "downloaders": [downloader] if downloader else [],
+        "brush_keyword": config.pop("brush_keyword", "刷流"),
+        "cross_keyword": config.pop("cross_keyword", "辅种"),
         **config,
     })
     service = _FakeService(downloader, torrents)
@@ -263,17 +265,19 @@ def test_titles_match_modes() -> None:
     assert titles_match("", b, "loose") is False
 
 
-def test_brush_tag_matching() -> None:
-    """刷流标签应同时匹配全局标签与按站点生成的标签。"""
-    assert has_brush_tag(["刷流"], ["刷流"]) is True
-    assert has_brush_tag(["刷流-聆音"], ["刷流"]) is True
-    assert has_brush_tag(["辅种"], ["刷流"]) is False
+def test_brush_keyword_matching() -> None:
+    """刷流关键词按子串匹配：标签包含关键词即命中。"""
+    assert has_brush_tag(["刷流"], "刷流") is True
+    assert has_brush_tag(["刷流-聆音"], "刷流") is True
+    assert has_brush_tag(["辅种"], "刷流") is False
+    assert has_brush_tag(["我的刷流任务"], "刷流") is True
 
 
-def test_cross_tag_matching() -> None:
-    """辅种标签按任一命中判定。"""
-    assert has_cross_tag(["已整理", "辅种"], ["辅种"]) is True
-    assert has_cross_tag(["已整理"], ["辅种"]) is False
+def test_cross_keyword_matching() -> None:
+    """辅种关键词按子串匹配：「已整理」不含「辅种」，订阅种子不会被误识别。"""
+    assert has_cross_tag(["已整理", "辅种"], "辅种") is True
+    assert has_cross_tag(["已整理"], "辅种") is False
+    assert has_cross_tag(["不辅种"], "辅种") is True
 
 
 def test_complete_detection() -> None:
