@@ -177,7 +177,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -612,6 +612,7 @@ class SeedLinkCleaner(_PluginBase):
         watch_states = self.__load_watch_states()
         link_map = self.__load_link_map()
         events = self.__load_events()
+        cross_seen_total = 0
 
         deleted_seeds: List[Dict[str, Any]] = []
         # 本轮各下载器的刷流种子与辅种种子快照，用于关联匹配
@@ -630,10 +631,12 @@ class SeedLinkCleaner(_PluginBase):
             dl_type = str(getattr(service, "type", "") or "")
             brush_now: Dict[str, Dict[str, Any]] = {}
             cross_now: Dict[str, Dict[str, Any]] = {}
+            downloader_tags: Set[str] = set()
             for torrent in torrents:
                 if torrent is None:
                     continue
                 tags = torrent_tags(torrent, dl_type)
+                downloader_tags.update(tags)
                 info_hash = torrent_hash(torrent, dl_type)
                 if not info_hash:
                     continue
@@ -650,11 +653,19 @@ class SeedLinkCleaner(_PluginBase):
                     cross_now[info_hash] = record
             brush_snapshot[name] = brush_now
             cross_snapshot[name] = cross_now
+            if cross_now:
+                cross_seen_total += len(cross_now)
 
             known = watch_states.get(name) or {}
             if not known:
                 # 首次见到该下载器：只建基线，不产生删除事件
                 watch_states[name] = brush_now
+                if not brush_now and downloader_tags:
+                    logger.warning(
+                        f"刷流辅种联动清理：下载器 {name} 建立基线时未发现任何带刷流标签的种子，"
+                        f"但实际观察到以下标签：{'、'.join(sorted(downloader_tags))}。"
+                        "若站点刷流种子使用的是自定义标签，请在本插件配置的「刷流标签」中补充对应写法。"
+                    )
                 logger.info(f"刷流辅种联动清理：下载器 {name} 建立基线，监控刷流种子 {len(brush_now)} 个")
                 continue
             for info_hash, record in known.items():
@@ -689,6 +700,13 @@ class SeedLinkCleaner(_PluginBase):
                         bucket = targets.setdefault(name, [])
                         if cross_hash not in bucket:
                             bucket.append(cross_hash)
+
+        # 配置自检：刷流种子已删除但全程没见过辅种种子，辅种标签配置可能与实际不符
+        if deleted_seeds and cross_seen_total == 0:
+            logger.warning(
+                "刷流辅种联动清理：本轮刷流种子已删除，但未发现任何带辅种标签的种子。"
+                "若 IYUU 自动辅种种子使用的是自定义标签，请在本插件配置的「辅种标签」中补充对应写法。"
+            )
 
         # 清理观察映射：只保留仍在监控或近 30 天见过的条目
         cutoff = time.time() - _LINK_KEEP_DAYS * 86400

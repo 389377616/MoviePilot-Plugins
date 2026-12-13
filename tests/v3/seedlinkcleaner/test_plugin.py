@@ -337,6 +337,20 @@ def test_scan_keeps_mapping_for_live_brush_seed() -> None:
     assert link_map["brush1"]["cross"]["qbit"] == ["cross1"]
 
 
+def test_scan_warns_when_brush_tag_mismatch_on_baseline() -> None:
+    """基线建立时若无刷流种子但存在带标签种子，应输出配置自检提示。"""
+    import sys
+
+    log = sys.modules["app.sdk.logging"].logger
+    warnings: List[str] = []
+    log.warning = warnings.append
+
+    brush = _FakeTorrent("plain1", "Movie 2024", "MyBrush")
+    plugin = _make_plugin("qbit", [brush], dry_run=True)
+    plugin.scan()
+    assert any("自定义标签" in text and "MyBrush" in text for text in warnings)
+
+
 def main() -> int:
     """以普通脚本方式运行全部测试。"""
     tests = [
