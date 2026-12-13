@@ -173,6 +173,7 @@ torrent_tags = _seedlinkcleaner.torrent_tags
 torrent_title = _seedlinkcleaner.torrent_title
 titles_match = _seedlinkcleaner.titles_match
 extract_site = _seedlinkcleaner.extract_site
+extract_site_from_tags = _seedlinkcleaner.extract_site_from_tags
 
 
 class _FakeTorrent:
@@ -453,6 +454,15 @@ def test_extract_site_from_title_markers() -> None:
     assert extract_site("（某站）Movie") == "某站"
     assert extract_site("(site) Movie") == "site"
     assert extract_site("Movie 2024") == ""
+
+
+def test_extract_site_from_tags_prefers_site_list_then_brush_suffix() -> None:
+    """标签站点提取：站点名单精确匹配优先，其次取刷流标签后缀。"""
+    assert extract_site_from_tags(["已整理", "辅种", "聆音"], ["聆音", "M-Team"]) == "聆音"
+    assert extract_site_from_tags(["刷流-聆音"], ["M-Team"]) == "聆音"
+    assert extract_site_from_tags(["刷流-聆音"], [], "刷流") == "聆音"
+    assert extract_site_from_tags(["已整理", "辅种"], ["聆音"]) == ""
+    assert extract_site_from_tags(["自定义刷流-X"], [], "刷流") == ""
 
 
 def main() -> int:

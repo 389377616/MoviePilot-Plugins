@@ -54,6 +54,20 @@ def extract_site(title: str) -> str:
     return next((group for group in match.groups() if group), "")
 
 
+def extract_site_from_tags(tags: List[str], site_names: List[str] = (), brush_prefix: str = "刷流") -> str:
+    """从标签提取站点名：优先精确匹配站点名单（辅种种子的站点名标签），
+    其次取刷流标签的站点后缀（刷流-XX 中的 XX）；都取不到返回空字符串。"""
+    for tag in tags:
+        if tag in site_names:
+            return tag
+    if brush_prefix:
+        prefix = brush_prefix + "-"
+        for tag in tags:
+            if tag.startswith(prefix) and len(tag) > len(prefix):
+                return tag[len(prefix):]
+    return ""
+
+
 def normalize_title(title: str) -> str:
     """归一化种子标题：去括注段、去分隔符、转小写，用于宽松匹配。"""
     text = (title or "").strip().lower()
@@ -189,7 +203,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -611,6 +625,8 @@ class SeedLinkCleaner(_PluginBase):
             }
         )
         # 刷流种子 ↔ 辅种种子配对列表：每个刷流种子名下挂的各站点辅种种子
+        # 站点来源：标签优先（刷流-XX 后缀 / 站点名标签），标题标记兜底
+        site_names = self.__site_names()
         link_map = self.__load_link_map()
         pair_rows: List[dict] = []
         for brush_hash, entry in sorted(
@@ -618,12 +634,16 @@ class SeedLinkCleaner(_PluginBase):
             key=lambda item: float(item[1].get("last_seen") or 0),
             reverse=True,
         ):
-            brush_site = extract_site(str(entry.get("title") or ""))
+            brush_site = extract_site_from_tags(
+                entry.get("brush_tags") or [], site_names, self._brush_tags[0] if self._brush_tags else "刷流"
+            ) or extract_site(str(entry.get("title") or ""))
             cross_items: List[str] = []
             for downloader, items in (entry.get("cross") or {}).items():
                 for item in items:
                     cross_title = str(item.get("title") or "")
-                    cross_site = extract_site(cross_title)
+                    cross_site = extract_site_from_tags(
+                        item.get("tags") or [], site_names
+                    ) or extract_site(cross_title)
                     label = (
                         f"{cross_site} {cross_title[:20]}"
                         if cross_site else f"{downloader}/{cross_title[:24]}"
@@ -841,6 +861,7 @@ class SeedLinkCleaner(_PluginBase):
                     "last_seen": time.time(),
                 })
                 entry["title"] = brush_record.get("title") or entry["title"]
+                entry["brush_tags"] = brush_record.get("tags") or []
                 entry["last_seen"] = time.time()
                 targets = entry.setdefault("cross", {})
                 for cross_hash, cross_record in cross_now.items():
@@ -853,6 +874,7 @@ class SeedLinkCleaner(_PluginBase):
                             bucket.append({
                                 "hash": cross_hash,
                                 "title": cross_record.get("title") or "",
+                                "tags": cross_record.get("tags") or [],
                             })
 
         # 配置自检：刷流种子已删除但全程没见过辅种种子，辅种标签配置可能与实际不符
@@ -990,6 +1012,16 @@ class SeedLinkCleaner(_PluginBase):
                     logger.error(f"刷流辅种联动清理：删除下载器 {downloader} 辅种种子失败：{err}")
 
         return {"targets": targets, "deleted_hashes": deleted_hashes}
+
+    def __site_names(self) -> List[str]:
+        """读取 MoviePilot 站点名单，用于标签站点名精确匹配；失败时返回空列表。"""
+        try:
+            from app.db.oper.site import SiteOper
+
+            sites = SiteOper().list_order_by_pri() or []
+            return [str(getattr(site, "name", "") or "") for site in sites if getattr(site, "name", None)]
+        except Exception:  # noqa: BLE001
+            return []
 
     def __load_watch_states(self) -> Dict[str, Any]:
         """读取刷流种子差量快照。"""
