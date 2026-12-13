@@ -393,7 +393,7 @@ def test_scan_warns_when_brush_tag_mismatch_on_baseline() -> None:
     brush = _FakeTorrent("plain1", "Movie 2024", "MyBrush")
     plugin = _make_plugin("qbit", [brush], dry_run=True)
     plugin.scan()
-    assert any("自定义标签" in text and "MyBrush" in text for text in warnings)
+    assert any("自定义关键词" in text and "MyBrush" in text for text in warnings)
 
 
 def test_onlyonce_schedules_run_and_resets_toggle() -> None:
