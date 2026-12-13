@@ -469,27 +469,48 @@ def test_extract_site_from_tags_prefers_site_list_then_brush_suffix() -> None:
     assert extract_site_from_tags(["自定义刷流-X"], [], "刷流") == ""
 
 
-def test_page_lists_monitored_brush_seeds() -> None:
-    """详情页应列出监控中的刷流种子基础信息。"""
+def test_page_lists_monitored_seeds_with_cross_children() -> None:
+    """详情页种子列表：刷流种子行 + 当前在场辅种种子子行（缩进样式），全量显示。"""
     plugin = SeedLinkCleaner()
-    plugin._stub_data = {"watch_states": {"qbit": {
-        "h1": {"title": "Movie【M-Team】2024", "tags": ["刷流-聆音"], "state": "uploading"},
-    }}}
+    plugin._stub_data = {
+        "watch_states": {"qbit": {
+            "h1": {"title": "Movie【M-Team】2024", "tags": ["刷流-聆音"], "state": "uploading"},
+        }},
+        "cross_present": {"h1": [
+            {"hash": "c1", "title": "Movie 2024", "tags": ["辅种", "聆音"]},
+        ]},
+    }
     plugin._enabled = True
     page = plugin.get_page()
 
-    def _collect_texts(items):
+    def _collect(items):
         for item in items:
             if not isinstance(item, dict):
                 continue
             if "text" in item:
                 yield str(item["text"])
             for key in ("content", "props"):
-                if key in item:
-                    yield from _collect_texts(item[key] if isinstance(item[key], list) else [])
+                if key in item and isinstance(item[key], list):
+                    yield from _collect(item[key])
 
-    assert any("监控中的刷流种子" in text for text in _collect_texts(page))
-    assert any("Movie【M-Team】2024" in text for text in _collect_texts(page))
+    texts = list(_collect(page))
+    assert any("监控中的种子" in text for text in texts)
+    assert any("Movie【M-Team】2024" in text for text in texts)
+    assert any("⊔ 辅种 Movie 2024" in text for text in texts)
+
+    def _find_indent(items):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            props = item.get("props")
+            if isinstance(props, dict) and "ml-6" in str(props.get("class", "")):
+                return True
+            for key in ("content",):
+                if isinstance(item.get(key), list) and _find_indent(item[key]):
+                    return True
+        return False
+
+    assert _find_indent(page)
 
 
 def main() -> int:
