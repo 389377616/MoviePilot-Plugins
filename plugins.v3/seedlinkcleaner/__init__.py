@@ -40,15 +40,15 @@ _MAX_EVENTS = 200
 _BRACKET_PATTERN = re.compile(r"[【\[][^】\]]*[】\]]|[（(][^）)]*[）)]")
 # 标题模式
 NAME_MODES = ("exact", "normalized", "loose")
-# 标题开头的站点标记：【M-Team】 / [HDS] / （某站） / (site)
+# 标题中的站点标记：【M-Team】 / [HDS] / （某站） / (site)，可出现在标题任意位置
 _SITE_PATTERN = re.compile(
-    r"^(?:【([^】]+)】|\[([^\]]+)\]|（([^）]+)）|\(([^)]+)\))"
+    r"【([^】]+)】|\[([^\]]+)\]|（([^）]+)）|\(([^)]+)\)"
 )
 
 
 def extract_site(title: str) -> str:
-    """从标题开头的站点标记提取站点名，无标记时返回空字符串。"""
-    match = _SITE_PATTERN.match((title or "").strip())
+    """从标题中的站点标记提取站点名，无标记时返回空字符串。"""
+    match = _SITE_PATTERN.search(title or "")
     if not match:
         return ""
     return next((group for group in match.groups() if group), "")
