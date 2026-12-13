@@ -177,7 +177,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -525,7 +525,7 @@ class SeedLinkCleaner(_PluginBase):
                     self.__card("今日删除刷流种子", str(today["deleted"]), "mdi-delete-outline", 6, 3),
                     self.__card("今日清理辅种种子", str(today["cleaned"]), "mdi-playlist-remove", 6, 3),
                     self.__card("监控刷流种子", str(len(self.__load_watch_states())), "mdi-database-check", 6, 3),
-                    self.__card("观察映射", str(len(self.__load_link_map())), "mdi-link-variant", 6, 3),
+                    self.__card("监控辅种种子", str(self.__load_cross_count()), "mdi-link-variant", 6, 3),
                 ],
             }
         ]
@@ -576,6 +576,51 @@ class SeedLinkCleaner(_PluginBase):
                 ],
             }
         )
+        # 刷流种子 ↔ 辅种种子配对列表：每个刷流种子名下挂的各站点辅种种子
+        link_map = self.__load_link_map()
+        pair_rows: List[dict] = []
+        for brush_hash, entry in sorted(
+            link_map.items(),
+            key=lambda item: float(item[1].get("last_seen") or 0),
+            reverse=True,
+        ):
+            cross_items: List[str] = []
+            for downloader, items in (entry.get("cross") or {}).items():
+                for item in items:
+                    cross_title = item.get("title") if isinstance(item, dict) else ""
+                    cross_title = str(cross_title or "")[:20]
+                    label = f"{downloader}/{cross_title or str(item)[:8]}"
+                    if label not in cross_items:
+                        cross_items.append(label)
+            if not cross_items:
+                continue
+            pair_rows.append({
+                "component": "tr",
+                "content": [
+                    {"component": "td", "text": str(entry.get("title") or "")[:40]},
+                    {"component": "td", "text": str(len(cross_items))},
+                    {"component": "td", "text": "、".join(cross_items[:6])},
+                ],
+            })
+        if pair_rows:
+            content.append(
+                {
+                    "component": "VCard",
+                    "props": {"variant": "tonal", "class": "mt-3"},
+                    "content": [
+                        {"component": "VCardTitle",
+                         "text": f"刷流种子 ↔ 辅种种子配对（{len(pair_rows)} 个刷流种子有辅种种子）"},
+                        {"component": "VTable", "props": {"density": "compact", "hover": True},
+                         "content": [
+                             {"component": "thead",
+                              "content": [{"component": "tr",
+                                           "content": [{"component": "th", "text": text}
+                                                       for text in ("刷流种子", "辅种种子数", "辅种种子明细")]}]},
+                             {"component": "tbody", "content": pair_rows[:30]},
+                         ]},
+                    ],
+                }
+            )
         return content
 
     def get_dashboard(self, key: str = "", **kwargs: Any) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[dict]]]:
@@ -750,8 +795,14 @@ class SeedLinkCleaner(_PluginBase):
                 for cross_hash, cross_record in cross_now.items():
                     if titles_match(entry["title"], cross_record.get("title") or "", self._name_mode):
                         bucket = targets.setdefault(name, [])
-                        if cross_hash not in bucket:
-                            bucket.append(cross_hash)
+                        if not any(
+                            (item.get("hash") if isinstance(item, dict) else item) == cross_hash
+                            for item in bucket
+                        ):
+                            bucket.append({
+                                "hash": cross_hash,
+                                "title": cross_record.get("title") or "",
+                            })
 
         # 配置自检：刷流种子已删除但全程没见过辅种种子，辅种标签配置可能与实际不符
         if deleted_seeds and cross_seen_total == 0:
@@ -809,6 +860,7 @@ class SeedLinkCleaner(_PluginBase):
         self.save_data("watch_states", watch_states)
         self.save_data("link_map", link_map)
         self.save_data("events", events)
+        self.save_data("cross_count", cross_seen_total)
 
         summary = "\n".join(summary_lines) if summary_lines else "本轮无刷流种子被删除"
         if self._notify and summary_lines:
@@ -852,8 +904,9 @@ class SeedLinkCleaner(_PluginBase):
         # 来源一：插件积累的观察映射（刷流种子 hash -> 辅种种子 hash）
         entry = link_map.get(seed["hash"])
         if entry:
-            for downloader, hashes in (entry.get("cross") or {}).items():
-                for info_hash in hashes:
+            for downloader, items in (entry.get("cross") or {}).items():
+                for item in items:
+                    info_hash = item.get("hash") if isinstance(item, dict) else item
                     collect(downloader, info_hash)
 
         # 来源二：标题匹配兜底（覆盖映射未建立前刷流种子就被删除的情况）
@@ -896,6 +949,14 @@ class SeedLinkCleaner(_PluginBase):
         """读取刷流种子到辅种种子的观察映射。"""
         data = self.get_data("link_map")
         return data if isinstance(data, dict) else {}
+
+    def __load_cross_count(self) -> int:
+        """读取最近一轮扫描观察到的辅种种子总数。"""
+        data = self.get_data("cross_count")
+        try:
+            return int(data)
+        except (TypeError, ValueError):
+            return 0
 
     def __load_events(self) -> List[Dict[str, Any]]:
         """读取清理事件日志。"""

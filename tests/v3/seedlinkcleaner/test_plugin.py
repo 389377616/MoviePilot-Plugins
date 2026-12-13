@@ -367,7 +367,10 @@ def test_scan_keeps_mapping_for_live_brush_seed() -> None:
     plugin.scan()
     link_map = plugin._stub_data["link_map"]
     assert "brush1" in link_map
-    assert link_map["brush1"]["cross"]["qbit"] == ["cross1"]
+    cross_item = link_map["brush1"]["cross"]["qbit"][0]
+    assert cross_item["hash"] == "cross1"
+    assert cross_item["title"] == "Movie 2024"
+    assert plugin._stub_data["cross_count"] == 1
 
 
 def test_scan_warns_when_brush_tag_mismatch_on_baseline() -> None:
