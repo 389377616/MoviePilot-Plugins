@@ -40,6 +40,18 @@ _MAX_EVENTS = 200
 _BRACKET_PATTERN = re.compile(r"[【\[][^】\]]*[】\]]|[（(][^）)]*[）)]")
 # 标题模式
 NAME_MODES = ("exact", "normalized", "loose")
+# 标题开头的站点标记：【M-Team】 / [HDS] / （某站） / (site)
+_SITE_PATTERN = re.compile(
+    r"^(?:【([^】]+)】|\[([^\]]+)\]|（([^）]+)）|\(([^)]+)\))"
+)
+
+
+def extract_site(title: str) -> str:
+    """从标题开头的站点标记提取站点名，无标记时返回空字符串。"""
+    match = _SITE_PATTERN.match((title or "").strip())
+    if not match:
+        return ""
+    return next((group for group in match.groups() if group), "")
 
 
 def normalize_title(title: str) -> str:
@@ -177,7 +189,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.2"
+    plugin_version = "1.5.0"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -606,12 +618,16 @@ class SeedLinkCleaner(_PluginBase):
             key=lambda item: float(item[1].get("last_seen") or 0),
             reverse=True,
         ):
+            brush_site = extract_site(str(entry.get("title") or ""))
             cross_items: List[str] = []
             for downloader, items in (entry.get("cross") or {}).items():
                 for item in items:
-                    cross_title = item.get("title") if isinstance(item, dict) else ""
-                    cross_title = str(cross_title or "")[:20]
-                    label = f"{downloader}/{cross_title or str(item)[:8]}"
+                    cross_title = str(item.get("title") or "")
+                    cross_site = extract_site(cross_title)
+                    label = (
+                        f"{cross_site} {cross_title[:20]}"
+                        if cross_site else f"{downloader}/{cross_title[:24]}"
+                    )
                     if label not in cross_items:
                         cross_items.append(label)
             if not cross_items:
@@ -620,6 +636,7 @@ class SeedLinkCleaner(_PluginBase):
                 "component": "tr",
                 "content": [
                     {"component": "td", "text": str(entry.get("title") or "")[:40]},
+                    {"component": "td", "text": brush_site or "—"},
                     {"component": "td", "text": str(len(cross_items))},
                     {"component": "td", "text": "、".join(cross_items[:6])},
                 ],
@@ -637,7 +654,7 @@ class SeedLinkCleaner(_PluginBase):
                              {"component": "thead",
                               "content": [{"component": "tr",
                                            "content": [{"component": "th", "text": text}
-                                                       for text in ("刷流种子", "辅种种子数", "辅种种子明细")]}]},
+                                                       for text in ("刷流种子", "站点", "辅种种子数", "辅种种子明细")]}]},
                              {"component": "tbody", "content": pair_rows[:30]},
                          ]},
                     ],

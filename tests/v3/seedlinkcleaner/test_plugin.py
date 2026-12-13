@@ -172,6 +172,7 @@ torrent_progress = _seedlinkcleaner.torrent_progress
 torrent_tags = _seedlinkcleaner.torrent_tags
 torrent_title = _seedlinkcleaner.torrent_title
 titles_match = _seedlinkcleaner.titles_match
+extract_site = _seedlinkcleaner.extract_site
 
 
 class _FakeTorrent:
@@ -443,6 +444,15 @@ def test_watched_seed_count_sums_across_downloaders() -> None:
     plugin._stub_data = {"watch_states": {"qbit": {"a": {}, "b": {}, "c": {}}, "tr": {"d": {}}}}
     count = plugin._SeedLinkCleaner__watched_seed_count()
     assert count == 4
+
+
+def test_extract_site_from_title_markers() -> None:
+    """从标题开头的站点标记提取站点名。"""
+    assert extract_site("Movie【M-Team】2024") == "M-Team"
+    assert extract_site("[HDS]Movie 2024") == "HDS"
+    assert extract_site("（某站）Movie") == "某站"
+    assert extract_site("(site) Movie") == "site"
+    assert extract_site("Movie 2024") == ""
 
 
 def main() -> int:
