@@ -177,7 +177,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -367,8 +367,12 @@ class SeedLinkCleaner(_PluginBase):
                                 "content": [
                                     {"component": "VSelect",
                                      "props": {"model": "name_mode", "label": "标题匹配模式",
-                                               "items": [{"title": mode, "value": mode} for mode in NAME_MODES],
-                                               "hint": "exact 精确 / normalized 归一化 / loose 宽松",
+                                               "items": [
+                                                   {"title": "精确匹配", "value": "exact"},
+                                                   {"title": "标准匹配（去站点标记）", "value": "normalized"},
+                                                   {"title": "宽松匹配（包含关系）", "value": "loose"},
+                                               ],
+                                               "hint": "精确=一字不差；标准=去掉【站点】标记和分隔符后比较；宽松=一方标题包含另一方也算",
                                                "persistentHint": True}}
                                 ],
                             },
