@@ -177,7 +177,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -195,6 +195,7 @@ class SeedLinkCleaner(_PluginBase):
     _protect_downloading: bool = True
     _notify: bool = True
     _onlyonce: bool = False
+    _reset: bool = False
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """读取配置并建立本次运行状态；允许重复调用。"""
@@ -212,9 +213,13 @@ class SeedLinkCleaner(_PluginBase):
         self._protect_downloading = bool(config.get("protect_downloading", True))
         self._notify = bool(config.get("notify", True))
         self._onlyonce = bool(config.get("onlyonce", False))
+        self._reset = bool(config.get("reset", False))
         if self._onlyonce:
             # 立即运行一次：交给宿主调度器延迟执行，随后把开关复位为关
             self.__schedule_once_run(config)
+        if self._reset:
+            # 数据重置：清空扫到的全部种子记录，下次扫描重新建立基线，随后复位开关
+            self.__reset_runtime_data(config)
 
     def get_state(self) -> bool:
         """返回插件是否启用。"""
@@ -388,7 +393,7 @@ class SeedLinkCleaner(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {"component": "VSwitch",
                                      "props": {"model": "onlyonce", "label": "立即运行一次",
@@ -398,7 +403,17 @@ class SeedLinkCleaner(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {"component": "VSwitch",
+                                     "props": {"model": "reset", "label": "数据重置",
+                                               "hint": "勾选后保存配置清空扫到的全部种子记录，下次扫描重新建立基线，运行完自动关闭本开关",
+                                               "persistentHint": True}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {"component": "VSwitch",
                                      "props": {"model": "notify", "label": "发送通知"}}
@@ -506,6 +521,7 @@ class SeedLinkCleaner(_PluginBase):
             "protect_downloading": True,
             "notify": True,
             "onlyonce": False,
+            "reset": False,
         }
 
     def get_page(self) -> List[dict]:
@@ -684,6 +700,18 @@ class SeedLinkCleaner(_PluginBase):
             logger.error(f"刷流辅种联动清理：安排立即运行失败 {err}")
         # 关闭一次性开关，下次打开配置时开关保持关闭
         config["onlyonce"] = False
+        self.update_config(config)
+
+    def __reset_runtime_data(self, config: Dict[str, Any]) -> None:
+        """数据重置：清空插件扫到的全部种子记录（监控基线、配对映射、事件日志），下次扫描重新建立基线。"""
+        for key in ("watch_states", "link_map", "events", "cross_count"):
+            try:
+                self.del_data(key)
+            except Exception:  # noqa: BLE001
+                self.save_data(key, [] if key == "events" else (0 if key == "cross_count" else {}))
+        logger.info("刷流辅种联动清理：已重置扫到的全部种子信息，下次扫描将重新建立基线")
+        # 复位开关，下次打开配置时开关保持关闭
+        config["reset"] = False
         self.update_config(config)
 
     def scan(self, **kwargs: Any) -> str:

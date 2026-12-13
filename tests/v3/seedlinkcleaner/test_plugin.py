@@ -37,6 +37,9 @@ def _install_stub_modules():
         def save_data(self, key: str, value: Any) -> None:
             self._stub_data[key] = value
 
+        def del_data(self, key: str) -> None:
+            self._stub_data.pop(key, None)
+
         def update_config(self, config: Dict[str, Any]) -> bool:
             self._stub_config.update(config)
             return True
@@ -399,6 +402,20 @@ def test_onlyonce_schedules_run_and_resets_toggle() -> None:
     assert _Scheduler.submitted[0]["job_id"] == "SeedLinkCleaner.OnceRun"
     assert _Scheduler.submitted[0]["func"] == plugin.scan
     assert plugin._stub_config.get("onlyonce") is False
+
+
+def test_reset_clears_runtime_data_and_resets_toggle() -> None:
+    """勾选数据重置保存后：清空全部种子记录且配置里的开关复位为关。"""
+    plugin = SeedLinkCleaner()
+    plugin._stub_data = {"watch_states": {"qbit": {}}, "link_map": {"x": {}},
+                         "events": [{"a": 1}], "cross_count": 5}
+    plugin._stub_config = {}
+    plugin.init_plugin({"enabled": True, "reset": True})
+    assert "watch_states" not in plugin._stub_data
+    assert "link_map" not in plugin._stub_data
+    assert "events" not in plugin._stub_data
+    assert "cross_count" not in plugin._stub_data
+    assert plugin._stub_config.get("reset") is False
 
 
 def main() -> int:
