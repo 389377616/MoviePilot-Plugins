@@ -177,7 +177,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -194,6 +194,7 @@ class SeedLinkCleaner(_PluginBase):
     _delete_files: bool = True
     _protect_downloading: bool = True
     _notify: bool = True
+    _onlyonce: bool = False
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         """读取配置并建立本次运行状态；允许重复调用。"""
@@ -210,6 +211,10 @@ class SeedLinkCleaner(_PluginBase):
         self._delete_files = bool(config.get("delete_files", True))
         self._protect_downloading = bool(config.get("protect_downloading", True))
         self._notify = bool(config.get("notify", True))
+        self._onlyonce = bool(config.get("onlyonce", False))
+        if self._onlyonce:
+            # 立即运行一次：交给宿主调度器延迟执行，随后把开关复位为关
+            self.__schedule_once_run(config)
 
     def get_state(self) -> bool:
         """返回插件是否启用。"""
@@ -385,6 +390,29 @@ class SeedLinkCleaner(_PluginBase):
                                 "component": "VCol",
                                 "props": {"cols": 12, "md": 6},
                                 "content": [
+                                    {"component": "VSwitch",
+                                     "props": {"model": "onlyonce", "label": "立即运行一次",
+                                               "hint": "勾选后保存配置立即运行一轮，运行完自动关闭本开关",
+                                               "persistentHint": True}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {"component": "VSwitch",
+                                     "props": {"model": "notify", "label": "发送通知"}}
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
                                     {"component": "VSelect",
                                      "props": {"model": "downloaders", "label": "监控的下载器",
                                                "multiple": True, "chips": True, "clearable": True,
@@ -437,20 +465,12 @@ class SeedLinkCleaner(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
+                                "props": {"cols": 12},
                                 "content": [
                                     {"component": "VSwitch",
                                      "props": {"model": "delete_files", "label": "删除辅种种子文件",
                                                "hint": "关闭时仅从下载器移除种子任务，保留文件",
                                                "persistentHint": True}}
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {"component": "VSwitch",
-                                     "props": {"model": "notify", "label": "发送通知"}}
                                 ],
                             },
                         ],
@@ -485,6 +505,7 @@ class SeedLinkCleaner(_PluginBase):
             "delete_files": True,
             "protect_downloading": True,
             "notify": True,
+            "onlyonce": False,
         }
 
     def get_page(self) -> List[dict]:
@@ -590,8 +611,35 @@ class SeedLinkCleaner(_PluginBase):
         )
 
     def stop_service(self) -> None:
-        """插件不持有私有后台资源，服务由宿主统一停止；可重复调用。"""
+        """插件不持有私有后台资源，服务由宿主统一停止；取消待执行的一次性任务；可重复调用。"""
+        try:
+            from app.sdk import scheduler as scheduler_sdk
+
+            scheduler_sdk.remove_plugin_once_job(
+                self.__class__.__name__,
+                f"{self.__class__.__name__}.OnceRun",
+            )
+        except Exception:  # noqa: BLE001
+            pass
         return None
+
+    def __schedule_once_run(self, config: Dict[str, Any]) -> None:
+        """保存配置时勾选「立即运行一次」，延迟几秒执行一轮扫描后自动关闭开关。"""
+        try:
+            from app.sdk import scheduler as scheduler_sdk
+
+            scheduler_sdk.add_plugin_once_job(
+                plugin_id=self.__class__.__name__,
+                job_id=f"{self.__class__.__name__}.OnceRun",
+                func=self.scan,
+                name="刷流辅种联动清理立即运行",
+                delay_seconds=3,
+            )
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"刷流辅种联动清理：安排立即运行失败 {err}")
+        # 关闭一次性开关，下次打开配置时开关保持关闭
+        config["onlyonce"] = False
+        self.update_config(config)
 
     def scan(self, **kwargs: Any) -> str:
         """执行一轮扫描：检测刷流种子消失并清理关联辅种种子，返回汇总文本。"""

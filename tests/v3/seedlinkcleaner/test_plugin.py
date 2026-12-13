@@ -10,10 +10,11 @@ import time
 from typing import Any, Dict, List, Optional
 
 
-def _install_stub_modules() -> type:
+def _install_stub_modules():
     """注入插件导入的宿主模块桩，使纯逻辑可以在无宿主环境下运行。"""
     if "app" in sys.modules:
-        return sys.modules["app.sdk.services"].DownloaderHelper
+        return (sys.modules["app.sdk.services"].DownloaderHelper,
+                sys.modules["app.sdk.scheduler"]._Scheduler)
 
     app = types.ModuleType("app")
     schemas = types.ModuleType("app.schemas")
@@ -23,6 +24,7 @@ def _install_stub_modules() -> type:
     sdk_events = types.ModuleType("app.sdk.events")
     sdk_logging = types.ModuleType("app.sdk.logging")
     sdk_services = types.ModuleType("app.sdk.services")
+    sdk_scheduler = types.ModuleType("app.sdk.scheduler")
 
     class _StubBase:
         """_PluginBase 桩：提供插件运行所需的数据与配置接口。"""
@@ -34,6 +36,12 @@ def _install_stub_modules() -> type:
 
         def save_data(self, key: str, value: Any) -> None:
             self._stub_data[key] = value
+
+        def update_config(self, config: Dict[str, Any]) -> bool:
+            self._stub_config.update(config)
+            return True
+
+        _stub_config: Dict[str, Any] = {}
 
         def post_message(self, **kwargs: Any) -> None:
             self._stub_messages.append(kwargs)
@@ -48,6 +56,29 @@ def _install_stub_modules() -> type:
 
     class _EventType:
         PluginAction = "PluginAction"
+
+    class _Scheduler:
+        """宿主调度器桩：记录一次性任务提交与取消。"""
+
+        submitted: List[Dict[str, Any]] = []
+        removed: List[Tuple[str, str]] = []
+
+        @staticmethod
+        def add_plugin_once_job(plugin_id, job_id, func, name, delay_seconds=0):
+            _Scheduler.submitted.append({
+                "plugin_id": plugin_id, "job_id": job_id, "func": func,
+                "name": name, "delay_seconds": delay_seconds,
+            })
+            return True
+
+        @staticmethod
+        def remove_plugin_once_job(plugin_id, job_id):
+            _Scheduler.removed.append((plugin_id, job_id))
+            return True
+
+    sdk_scheduler.add_plugin_once_job = _Scheduler.add_plugin_once_job
+    sdk_scheduler.remove_plugin_once_job = _Scheduler.remove_plugin_once_job
+    sdk_scheduler._Scheduler = _Scheduler
 
     class _BaseModel:
         """pydantic BaseModel 桩：接受 kwargs 并直接挂成属性。"""
@@ -109,12 +140,13 @@ def _install_stub_modules() -> type:
         "app.sdk.events": sdk_events,
         "app.sdk.logging": sdk_logging,
         "app.sdk.services": sdk_services,
+        "app.sdk.scheduler": sdk_scheduler,
         "pydantic": pydantic_stub,
     })
-    return _DownloaderHelper
+    return _DownloaderHelper, _Scheduler
 
 
-_DownloaderHelper = _install_stub_modules()
+_DownloaderHelper, _Scheduler = _install_stub_modules()
 
 import os  # noqa: E402
 _WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -188,6 +220,7 @@ def _make_plugin(downloader: str, torrents: List[_FakeTorrent], **config) -> See
     plugin = SeedLinkCleaner()
     plugin._stub_data = {}
     plugin._stub_messages = []
+    plugin._stub_config = {}
     plugin.init_plugin({
         "enabled": True,
         "dry_run": config.pop("dry_run", True),
@@ -349,6 +382,20 @@ def test_scan_warns_when_brush_tag_mismatch_on_baseline() -> None:
     plugin = _make_plugin("qbit", [brush], dry_run=True)
     plugin.scan()
     assert any("自定义标签" in text and "MyBrush" in text for text in warnings)
+
+
+def test_onlyonce_schedules_run_and_resets_toggle() -> None:
+    """勾选立即运行一次保存后：提交一次性任务且配置里的开关复位为关。"""
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    plugin = SeedLinkCleaner()
+    plugin._stub_data = {}
+    plugin._stub_messages = []
+    plugin._stub_config = {}
+    plugin.init_plugin({"enabled": True, "onlyonce": True})
+    assert len(_Scheduler.submitted) == 1
+    assert _Scheduler.submitted[0]["job_id"] == "SeedLinkCleaner.OnceRun"
+    assert _Scheduler.submitted[0]["func"] == plugin.scan
+    assert plugin._stub_config.get("onlyonce") is False
 
 
 def main() -> int:
