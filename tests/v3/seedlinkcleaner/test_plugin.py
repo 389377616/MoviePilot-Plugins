@@ -1,0 +1,365 @@
+"""刷流辅种联动清理插件的纯逻辑测试。
+
+覆盖标题归一化与匹配、刷流/辅种标签判定、完成度判定、配置边界，
+以及一轮扫描的差量检测与双条件清理流程（宿主依赖以桩模块注入）。
+"""
+
+import sys
+import types
+import time
+from typing import Any, Dict, List, Optional
+
+
+def _install_stub_modules() -> type:
+    """注入插件导入的宿主模块桩，使纯逻辑可以在无宿主环境下运行。"""
+    if "app" in sys.modules:
+        return sys.modules["app.sdk.services"].DownloaderHelper
+
+    app = types.ModuleType("app")
+    schemas = types.ModuleType("app.schemas")
+    schemas_types = types.ModuleType("app.schemas.types")
+    sdk = types.ModuleType("app.sdk")
+    sdk_plugin = types.ModuleType("app.sdk.plugin")
+    sdk_events = types.ModuleType("app.sdk.events")
+    sdk_logging = types.ModuleType("app.sdk.logging")
+    sdk_services = types.ModuleType("app.sdk.services")
+
+    class _StubBase:
+        """_PluginBase 桩：提供插件运行所需的数据与配置接口。"""
+
+        _stub_data: Dict[str, Any] = {}
+
+        def get_data(self, key: str, default: Any = None) -> Any:
+            return self._stub_data.get(key, default)
+
+        def save_data(self, key: str, value: Any) -> None:
+            self._stub_data[key] = value
+
+        def post_message(self, **kwargs: Any) -> None:
+            self._stub_messages.append(kwargs)
+
+        _stub_messages: List[Dict[str, Any]] = []
+
+    class _Response:
+        def __init__(self, success: bool = True, message: str = "", data: Any = None):
+            self.success = success
+            self.message = message
+            self.data = data
+
+    class _EventType:
+        PluginAction = "PluginAction"
+
+    class _BaseModel:
+        """pydantic BaseModel 桩：接受 kwargs 并直接挂成属性。"""
+
+        def __init__(self, **kwargs: Any):
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+
+    pydantic_stub = types.ModuleType("pydantic")
+    pydantic_stub.BaseModel = _BaseModel
+
+    class _DownloaderHelper:
+        """下载器助手桩：类级注册表供插件每次新建实例时读取。"""
+
+        _registry: Dict[str, Any] = {}
+        deleted_calls: List[Dict[str, Any]] = []
+
+        def __init__(self, services: Optional[Dict[str, Any]] = None):
+            self._services = services if services is not None else dict(self._registry)
+            self.deleted_calls = []
+
+        def get_services(self, name_filters=None):
+            if not self._services:
+                return {}
+            if name_filters:
+                return {n: s for n, s in self._services.items() if n in name_filters}
+            return dict(self._services)
+
+        def get_service(self, name: str):
+            return self._services.get(name)
+
+    sdk_plugin._PluginBase = _StubBase
+    sdk_events.Event = object
+
+    def _register(*args, **kwargs):
+        """eventmanager.register 装饰器桩：原样返回函数。"""
+        def decorator(func):
+            return func
+        return decorator
+
+    sdk_events.eventmanager = types.SimpleNamespace(register=_register)
+    sdk_logging.logger = types.SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+    )
+    schemas.Response = _Response
+    schemas_types.EventType = _EventType
+    sdk_services.DownloaderHelper = _DownloaderHelper
+
+    app.schemas = schemas
+    app.sdk = sdk
+    sys.modules.update({
+        "app": app,
+        "app.schemas": schemas,
+        "app.schemas.types": schemas_types,
+        "app.sdk": sdk,
+        "app.sdk.plugin": sdk_plugin,
+        "app.sdk.events": sdk_events,
+        "app.sdk.logging": sdk_logging,
+        "app.sdk.services": sdk_services,
+        "pydantic": pydantic_stub,
+    })
+    return _DownloaderHelper
+
+
+_DownloaderHelper = _install_stub_modules()
+
+import os  # noqa: E402
+_WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+_PLUGIN_FILE = os.path.join(_WORKSPACE_ROOT, "plugins.v3", "seedlinkcleaner", "__init__.py")
+
+import importlib.util  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("seedlinkcleaner", _PLUGIN_FILE)
+_seedlinkcleaner = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_seedlinkcleaner)
+
+NAME_MODES = _seedlinkcleaner.NAME_MODES
+SeedLinkCleaner = _seedlinkcleaner.SeedLinkCleaner
+has_brush_tag = _seedlinkcleaner.has_brush_tag
+has_cross_tag = _seedlinkcleaner.has_cross_tag
+is_complete = _seedlinkcleaner.is_complete
+normalize_title = _seedlinkcleaner.normalize_title
+torrent_hash = _seedlinkcleaner.torrent_hash
+torrent_progress = _seedlinkcleaner.torrent_progress
+torrent_tags = _seedlinkcleaner.torrent_tags
+torrent_title = _seedlinkcleaner.torrent_title
+titles_match = _seedlinkcleaner.titles_match
+
+
+class _FakeTorrent:
+    """qBittorrent 风格的种子桩：字段同时支持属性与 dict 访问。"""
+
+    def __init__(self, hash: str, name: str, tags: str, state: str = "uploading", progress: float = 1.0):
+        self.hash = hash
+        self.name = name
+        self.tags = tags
+        self.state = state
+        self.progress = progress
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+
+class _FakeService:
+    """下载器服务桩。"""
+
+    def __init__(self, name: str, torrents: List[Any]):
+        self.name = name
+        self.type = "qbittorrent"
+        self.instance = _FakeDownloader(torrents)
+
+
+class _FakeDownloader:
+    """下载器实例桩：记录删除调用。"""
+
+    def __init__(self, torrents: List[Any]):
+        self._torrents = torrents
+        self.deleted_calls: List[Dict[str, Any]] = []
+
+    def is_inactive(self) -> bool:
+        return False
+
+    def get_torrents(self, ids=None):
+        if ids:
+            return [t for t in self._torrents if t.hash in ids], None
+        return list(self._torrents), None
+
+    def delete_torrents(self, ids, delete_file=True):
+        self.deleted_calls.append({"ids": list(ids), "delete_file": delete_file})
+        self._torrents = [t for t in self._torrents if t.hash not in ids]
+        return True
+
+
+def _make_plugin(downloader: str, torrents: List[_FakeTorrent], **config) -> SeedLinkCleaner:
+    """构造配置好并注入下载器服务的插件实例。"""
+    plugin = SeedLinkCleaner()
+    plugin._stub_data = {}
+    plugin._stub_messages = []
+    plugin.init_plugin({
+        "enabled": True,
+        "dry_run": config.pop("dry_run", True),
+        "downloaders": [downloader] if downloader else [],
+        **config,
+    })
+    service = _FakeService(downloader, torrents)
+    _DownloaderHelper._registry = {downloader: service}
+    return plugin
+
+
+def _set_torrents(plugin: SeedLinkCleaner, torrents: List[_FakeTorrent]) -> None:
+    """替换下载器中的种子列表。"""
+    _service(plugin).instance._torrents = torrents
+
+
+def _service(plugin: SeedLinkCleaner) -> _FakeService:
+    """取回注入的下载器服务桩。"""
+    return list(_DownloaderHelper._registry.values())[0]
+
+
+def test_normalize_title_strips_brackets_and_lowercases() -> None:
+    """归一化标题应去除站点括注并忽略大小写与分隔符差异。"""
+    assert normalize_title("Movie【M-Team】2024 REPACK") == "movie2024repack"
+    assert normalize_title("[HDS]Wonder.Woman.2024.1080p") == "wonderwoman20241080p"
+
+
+def test_titles_match_modes() -> None:
+    """三种匹配模式的行为符合预期。"""
+    a = "Movie【M-Team】2024"
+    b = "[HDS]Movie 2024"
+    assert titles_match(a, b, "exact") is False
+    assert titles_match(a, b, "normalized") is True
+    assert titles_match("Movie 2024", "Movie 2024 REPACK", "loose") is True
+    assert titles_match("", b, "loose") is False
+
+
+def test_brush_tag_matching() -> None:
+    """刷流标签应同时匹配全局标签与按站点生成的标签。"""
+    assert has_brush_tag(["刷流"], ["刷流"]) is True
+    assert has_brush_tag(["刷流-聆音"], ["刷流"]) is True
+    assert has_brush_tag(["辅种"], ["刷流"]) is False
+
+
+def test_cross_tag_matching() -> None:
+    """辅种标签按任一命中判定。"""
+    assert has_cross_tag(["已整理", "辅种"], ["辅种"]) is True
+    assert has_cross_tag(["已整理"], ["辅种"]) is False
+
+
+def test_complete_detection() -> None:
+    """完成度按 progress 判定，兼容 0~1 与 0~100 两种口径。"""
+    assert is_complete(_FakeTorrent("a", "t", "", progress=1.0), "qbittorrent") is True
+    assert is_complete(_FakeTorrent("a", "t", "", progress=100), "qbittorrent") is True
+    assert is_complete(_FakeTorrent("a", "t", "", progress=50.0), "qbittorrent") is False
+
+
+def test_bounded_int_clamps() -> None:
+    """配置数值应被限制在合法区间。"""
+    assert SeedLinkCleaner._SeedLinkCleaner__bounded_int("0", 5, 1, 1440) == 1
+    assert SeedLinkCleaner._SeedLinkCleaner__bounded_int("9999", 5, 1, 1440) == 1440
+    assert SeedLinkCleaner._SeedLinkCleaner__bounded_int(None, 5, 1, 1440) == 5
+    assert SeedLinkCleaner._SeedLinkCleaner__bounded_int("abc", 5, 1, 1440) == 5
+
+
+def test_scan_detects_deleted_brush_seed_and_cleans_cross() -> None:
+    """一轮扫描：基线建立后刷流种子消失，应命中并清理关联辅种种子。"""
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音", progress=1.0)
+    cross = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种", progress=1.0)
+    plugin = _make_plugin("qbit", [brush, cross], dry_run=False)
+    first = plugin.scan()
+    assert first == "本轮无刷流种子被删除"
+    assert "qbit" in plugin._stub_data["watch_states"]
+
+    # 刷流种子被刷流插件删除，只剩辅种种子
+    _set_torrents(plugin, [cross])
+    summary = plugin.scan()
+    assert "已删除，命中辅种种子 1 个" in summary
+    assert _service(plugin).instance.deleted_calls[-1]["ids"] == ["cross1"]
+    assert _service(plugin).instance.deleted_calls[-1]["delete_file"] is True
+    events = plugin._stub_data["events"]
+    assert events[-1]["cross"][0]["hash"] == "cross1"
+
+
+def test_scan_dry_run_records_without_deleting() -> None:
+    """试运行模式下只记录不删除。"""
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    cross = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种", progress=1.0)
+    plugin = _make_plugin("qbit", [brush, cross], dry_run=True)
+    plugin.scan()
+    _set_torrents(plugin, [cross])
+    summary = plugin.scan()
+    assert "试运行记录" in summary
+    assert _service(plugin).instance.deleted_calls == []
+
+
+def test_scan_requires_cross_tag_to_delete() -> None:
+    """不带辅种标签的同标题种子不得被删除。"""
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    plain = _FakeTorrent("plain1", "Movie 2024", "已整理", progress=1.0)
+    plugin = _make_plugin("qbit", [brush, plain], dry_run=False)
+    plugin.scan()
+    _set_torrents(plugin, [])
+    summary = plugin.scan()
+    assert "未发现关联辅种种子" in summary
+    assert _service(plugin).instance.deleted_calls == []
+
+
+def test_scan_protects_downloading_cross_seed() -> None:
+    """未下载完成的辅种种子在保护开关开启时不得被删除。"""
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    downloading = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种", progress=0.4)
+    plugin = _make_plugin("qbit", [brush, downloading], dry_run=False)
+    plugin.scan()
+    _set_torrents(plugin, [])
+    summary = plugin.scan()
+    assert "未发现关联辅种种子" in summary
+    assert _service(plugin).instance.deleted_calls == []
+
+
+def test_scan_title_matching_fallback_without_link_map() -> None:
+    """观察映射为空时（刷流种子在基线前就被删），标题匹配兜底仍应命中。"""
+    plugin = _make_plugin("qbit", [], dry_run=False)
+    plugin._stub_data["watch_states"] = {"qbit": {}}
+    plugin._stub_data["events"] = []
+    plugin._stub_data["link_map"] = {}
+    brush_gone = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    plugin._stub_data["watch_states"] = {
+        "qbit": {"brush1": {"title": "Movie【M-Team】2024", "last_seen": time.time()}},
+    }
+    _set_torrents(plugin, [
+        _FakeTorrent("cross1", "Movie 2024", "已整理,辅种", progress=1.0),
+    ])
+    summary = plugin.scan()
+    assert "命中辅种种子 1 个" in summary
+    assert "已删除 1 个" in summary
+
+
+def test_scan_keeps_mapping_for_live_brush_seed() -> None:
+    """刷流种子仍在下载器时，观察映射应按标题积累。"""
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    cross = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种")
+    plugin = _make_plugin("qbit", [brush, cross], dry_run=True)
+    plugin.scan()
+    link_map = plugin._stub_data["link_map"]
+    assert "brush1" in link_map
+    assert link_map["brush1"]["cross"]["qbit"] == ["cross1"]
+
+
+def main() -> int:
+    """以普通脚本方式运行全部测试。"""
+    tests = [
+        (name, obj)
+        for name, obj in sorted(globals().items())
+        if name.startswith("test_") and callable(obj)
+    ]
+    failed = 0
+    for name, func in tests:
+        try:
+            func()
+            print(f"PASS {name}")
+        except AssertionError as err:
+            failed += 1
+            import traceback
+            traceback.print_exc()
+            print(f"FAIL {name}: {err}")
+        except Exception as err:  # noqa: BLE001
+            failed += 1
+            print(f"ERROR {name}: {type(err).__name__}: {err}")
+    print(f"\n{len(tests) - failed}/{len(tests)} passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

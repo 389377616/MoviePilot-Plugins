@@ -1,0 +1,876 @@
+"""刷流辅种联动清理插件。
+
+监控下载器中「刷流种子」（带刷流标签，由站点刷流插件下载并托管）的消失行为：
+刷流种子被删除（分享率达标、做种时间到、动态删种等触发刷流插件删种）时，
+自动找出因该刷流种子而被 IYUU 自动辅种插件下载进下载器的「辅种种子」
+（带辅种标签），一并删除，避免假做种种子残留、以及 IYUU 插件把原种
+从原站点重新下载回来的问题。
+
+设计要点：
+- 刷流插件删种后不会发出任何事件，因此本插件按周期扫描下载器，
+  用「上一轮存在、本轮消失」的差量检测刷流种子被删除；
+- 刷流种子与辅种种子的关联优先使用插件自己积累的观察映射
+  （刷流种子 hash -> 辅种种子 hash），映射不足时按标题匹配兜底；
+- 删除对象必须同时满足：带辅种标签 + 标题与已删除刷流种子匹配，双重条件防误删；
+- 默认试运行（只记录不删除），确认日志无误后再关闭试运行真正删除。
+"""
+
+import re
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from pydantic import BaseModel
+
+from app import schemas
+from app.schemas.types import EventType
+from app.sdk.events import Event, eventmanager
+from app.sdk.logging import logger
+from app.sdk.plugin import _PluginBase
+from app.sdk.services import DownloaderHelper
+
+# 观察映射保留天数
+_LINK_KEEP_DAYS = 30
+# 观察映射最大条数
+_LINK_MAX_ENTRIES = 1000
+# 差量快照中单个下载器保留的最长天数（超过未再见的刷流种子从快照移除）
+_SNAPSHOT_KEEP_DAYS = 30
+# 事件日志保留条数
+_MAX_EVENTS = 200
+# 标题归一化：去掉【站点】/[站点]/（站点）等括注段
+_BRACKET_PATTERN = re.compile(r"[【\[][^】\]]*[】\]]|[（(][^）)]*[）)]")
+# 标题模式
+NAME_MODES = ("exact", "normalized", "loose")
+
+
+def normalize_title(title: str) -> str:
+    """归一化种子标题：去括注段、去分隔符、转小写，用于宽松匹配。"""
+    text = (title or "").strip().lower()
+    text = _BRACKET_PATTERN.sub(" ", text)
+    text = re.sub(r"[^\w]+", "", text, flags=re.UNICODE)
+    return text
+
+
+def titles_match(title_a: str, title_b: str, mode: str) -> bool:
+    """按配置的匹配模式判断两个标题是否视为同一内容。"""
+    if not title_a or not title_b:
+        return False
+    if mode == "exact":
+        return title_a.strip().lower() == title_b.strip().lower()
+    if mode == "loose":
+        a, b = normalize_title(title_a), normalize_title(title_b)
+        return bool(a) and bool(b) and (a in b or b in a)
+    a, b = normalize_title(title_a), normalize_title(title_b)
+    return bool(a) and bool(b) and a == b
+
+
+def torrent_hash(torrent: Any, dl_type: str) -> str:
+    """读取种子 hash：qBittorrent 用 hash，Transmission 用 hashString。"""
+    try:
+        if dl_type == "qbittorrent":
+            return str(torrent.get("hash") or "")
+        return str(getattr(torrent, "hashString", "") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def torrent_title(torrent: Any, dl_type: str) -> str:
+    """读取种子标题。"""
+    try:
+        if dl_type == "qbittorrent":
+            return str(torrent.get("name") or "")
+        return str(getattr(torrent, "name", "") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def torrent_tags(torrent: Any, dl_type: str) -> List[str]:
+    """读取种子标签列表。"""
+    try:
+        if dl_type == "qbittorrent":
+            raw = torrent.get("tags") or ""
+            return [item.strip() for item in str(raw).split(",") if item.strip()]
+        labels = getattr(torrent, "labels", None) or []
+        return [str(item).strip() for item in labels if str(item).strip()]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def torrent_progress(torrent: Any, dl_type: str) -> float:
+    """读取完成度并归一为 0~1；读不到返回 -1。"""
+    try:
+        if dl_type == "qbittorrent":
+            value = torrent.get("progress")
+        else:
+            value = getattr(torrent, "progress", None)
+        if value is None:
+            return -1.0
+        number = float(value)
+        return number / 100 if number > 1.5 else number
+    except Exception:  # noqa: BLE001
+        return -1.0
+
+
+def torrent_state_text(torrent: Any, dl_type: str) -> str:
+    """读取状态文本（用于展示与日志）。"""
+    try:
+        if dl_type == "qbittorrent":
+            return str(torrent.get("state") or "")
+        value = getattr(torrent, "status", None)
+        return str(getattr(value, "value", value) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def is_complete(torrent: Any, dl_type: str) -> bool:
+    """判断种子是否已下载完成（做种或已完成校验）。"""
+    progress = torrent_progress(torrent, dl_type)
+    if progress >= 0:
+        return progress >= 0.999
+    state = torrent_state_text(torrent, dl_type).replace("_", " ").strip().lower()
+    return state in {"seeding", "stopped", "paused", "pausedup", "stoppedup",
+                     "uploading", "stalledup", "queuedup", "forcedup", "checkingup"}
+
+
+def has_brush_tag(tags: List[str], brush_tags: List[str]) -> bool:
+    """判断种子是否带刷流标签（支持「刷流」与「刷流-站点」前缀形态）。"""
+    for tag in tags:
+        for configured in brush_tags:
+            if tag == configured or tag.startswith(configured + "-"):
+                return True
+    return False
+
+
+def has_cross_tag(tags: List[str], cross_tags: List[str]) -> bool:
+    """判断种子是否带任一辅种标签。"""
+    return any(tag in cross_tags for tag in tags)
+
+
+class StatusData(BaseModel):
+    """插件状态接口的业务数据。"""
+
+    enabled: bool
+    dry_run: bool
+    downloaders: List[str]
+    watched: int
+    links: int
+    events: int
+    today_deleted: int
+    today_cleaned: int
+
+
+class EventItem(BaseModel):
+    """清理事件日志条目。"""
+
+    time: str
+    downloader: str
+    brush_title: str
+    cross_count: int
+    dry_run: bool
+    deleted: bool
+
+
+class SeedLinkCleaner(_PluginBase):
+    """刷流辅种联动清理插件。"""
+
+    plugin_name = "刷流辅种联动清理"
+    plugin_desc = ("监控刷流种子被站点刷流插件删除的差量行为，"
+                   "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
+                   "避免假做种种子残留与原种被重复下载。")
+    plugin_icon = "Moviepilot_A.png"
+    plugin_version = "1.0.0"
+    plugin_author = "your-name"
+    author_url = "https://github.com/your-name"
+    plugin_config_prefix = "seedlinkcleaner_"
+    plugin_order = 22
+    auth_level = 2
+
+    _enabled: bool = False
+    _downloaders: List[str] = []
+    _check_interval: int = 5
+    _brush_tags: str = "刷流"
+    _cross_tags: str = "辅种"
+    _name_mode: str = "normalized"
+    _dry_run: bool = True
+    _delete_files: bool = True
+    _protect_downloading: bool = True
+    _notify: bool = True
+
+    def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
+        """读取配置并建立本次运行状态；允许重复调用。"""
+        config = config or {}
+        self._enabled = bool(config.get("enabled"))
+        self._downloaders = [str(name) for name in (config.get("downloaders") or []) if name]
+        self._check_interval = self.__bounded_int(config.get("check_interval"), 5, 1, 1440)
+        self._brush_tags = [item.strip() for item in str(config.get("brush_tags") or "刷流").split(",") if item.strip()]
+        self._cross_tags = [item.strip() for item in str(config.get("cross_tags") or "辅种").split(",") if item.strip()]
+        self._name_mode = str(config.get("name_mode") or "normalized").strip().lower()
+        if self._name_mode not in NAME_MODES:
+            self._name_mode = "normalized"
+        self._dry_run = bool(config.get("dry_run", True))
+        self._delete_files = bool(config.get("delete_files", True))
+        self._protect_downloading = bool(config.get("protect_downloading", True))
+        self._notify = bool(config.get("notify", True))
+
+    def get_state(self) -> bool:
+        """返回插件是否启用。"""
+        return self._enabled
+
+    @staticmethod
+    def get_command() -> List[Dict[str, Any]]:
+        """注册远程命令：立即执行一轮联动清理。"""
+        return [
+            {
+                "cmd": "/刷流辅种清理",
+                "event": EventType.PluginAction,
+                "desc": "立即执行刷流辅种联动清理",
+                "category": "插件命令",
+                "data": {"action": "seedlinkcleaner_run"},
+            }
+        ]
+
+    @eventmanager.register(EventType.PluginAction)
+    def run_command(self, event: Event) -> None:
+        """响应远程命令并推送本轮清理汇总。"""
+        if not event or not isinstance(event.event_data, dict):
+            return
+        if event.event_data.get("action") != "seedlinkcleaner_run":
+            return
+        summary = self.scan()
+        self.post_message(
+            channel=event.event_data.get("channel"),
+            title="刷流辅种联动清理",
+            text=summary,
+            userid=event.event_data.get("user"),
+        )
+
+    def get_api(self) -> List[Dict[str, Any]]:
+        """注册插件 API：手动执行、状态与日志查询。"""
+        return [
+            {
+                "path": "/run",
+                "endpoint": self.api_run,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即执行一轮联动清理",
+                "response_model": schemas.Response[Dict[str, str]],
+            },
+            {
+                "path": "/status",
+                "endpoint": self.api_status,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询插件状态",
+                "response_model": schemas.Response[StatusData],
+            },
+            {
+                "path": "/log",
+                "endpoint": self.api_log,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询最近清理日志",
+                "response_model": schemas.Response[List[EventItem]],
+            },
+        ]
+
+    def api_run(self) -> schemas.Response:
+        """手动触发一轮清理，返回汇总文本。"""
+        return schemas.Response(success=True, data={"summary": self.scan()})
+
+    def api_status(self) -> schemas.Response[StatusData]:
+        """返回插件状态与统计。"""
+        stats = self.__today_stats()
+        return schemas.Response(
+            success=True,
+            data=StatusData(
+                enabled=self._enabled,
+                dry_run=self._dry_run,
+                downloaders=self._downloaders or ["(全部下载器)"],
+                watched=len(self.__load_watch_states()),
+                links=len(self.__load_link_map()),
+                events=len(self.__load_events()),
+                today_deleted=stats["deleted"],
+                today_cleaned=stats["cleaned"],
+            ),
+        )
+
+    def api_log(self) -> schemas.Response[List[EventItem]]:
+        """返回最近清理事件日志。"""
+        items: List[EventItem] = []
+        for entry in self.__load_events()[-50:]:
+            items.append(EventItem(
+                time=str(entry.get("time") or ""),
+                downloader=str(entry.get("downloader") or ""),
+                brush_title=str(entry.get("brush_title") or ""),
+                cross_count=len(entry.get("cross") or []),
+                dry_run=bool(entry.get("dry_run")),
+                deleted=bool(entry.get("deleted")),
+            ))
+        return schemas.Response(success=True, data=items)
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        """注册周期扫描服务。"""
+        if not self.get_state():
+            return []
+        return [
+            {
+                "id": f"{self.__class__.__name__}.Scan",
+                "name": "刷流辅种联动清理扫描",
+                "trigger": "interval",
+                "func": self.scan,
+                "kwargs": {"minutes": self._check_interval},
+            }
+        ]
+
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        """返回配置页面与默认配置。"""
+        downloader_items = [
+            {"title": name, "value": name}
+            for name in (DownloaderHelper().get_configs() or {}).keys()
+        ]
+        return [
+            {
+                "component": "VForm",
+                "content": [
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {"component": "VSwitch",
+                                     "props": {"model": "enabled", "label": "启用插件"}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {"component": "VSwitch",
+                                     "props": {"model": "dry_run", "label": "试运行（只记录不删除）",
+                                               "hint": "首次使用保持开启，确认日志无误后关闭",
+                                               "persistentHint": True}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {"component": "VTextField",
+                                     "props": {"model": "check_interval", "label": "扫描间隔(分钟)",
+                                               "placeholder": "5"}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {"component": "VSelect",
+                                     "props": {"model": "name_mode", "label": "标题匹配模式",
+                                               "items": [{"title": mode, "value": mode} for mode in NAME_MODES],
+                                               "hint": "exact 精确 / normalized 归一化 / loose 宽松",
+                                               "persistentHint": True}}
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {"component": "VSelect",
+                                     "props": {"model": "downloaders", "label": "监控的下载器",
+                                               "multiple": True, "chips": True, "clearable": True,
+                                               "items": downloader_items,
+                                               "hint": "不选则监控全部已配置下载器",
+                                               "persistentHint": True}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {"component": "VTextField",
+                                     "props": {"model": "brush_tags", "label": "刷流标签",
+                                               "placeholder": "刷流",
+                                               "hint": "刷流种子带的标签，逗号分隔；默认「刷流」可匹配「刷流-站点」",
+                                               "persistentHint": True}}
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {"component": "VTextField",
+                                     "props": {"model": "cross_tags", "label": "辅种标签",
+                                               "placeholder": "辅种",
+                                               "hint": "辅种种子带的标签，逗号分隔；默认「辅种」（IYUU 默认还会加「已整理」）",
+                                               "persistentHint": True}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {"component": "VSwitch",
+                                     "props": {"model": "protect_downloading", "label": "保护未完成的辅种种子",
+                                               "hint": "开启时只清理已下载完成的辅种种子",
+                                               "persistentHint": True}}
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {"component": "VSwitch",
+                                     "props": {"model": "delete_files", "label": "删除辅种种子文件",
+                                               "hint": "关闭时仅从下载器移除种子任务，保留文件",
+                                               "persistentHint": True}}
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {"component": "VSwitch",
+                                     "props": {"model": "notify", "label": "发送通知"}}
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {"component": "VAlert",
+                                     "props": {"type": "info", "variant": "tonal",
+                                               "text": "插件按周期扫描下载器：带刷流标签的种子上一轮存在、本轮消失即判定为被刷流插件删除，"
+                                                       "再按「辅种标签 + 标题匹配」找出因它而被 IYUU 自动辅种下载的辅种种子一并删除。"
+                                                       "删除对象必须同时带辅种标签且标题匹配，双条件防误删。"
+                                                       "首次使用请保持试运行开启，在详情页/日志确认命中正确后再关闭试运行。"}}
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ], {
+            "enabled": False,
+            "dry_run": True,
+            "check_interval": 5,
+            "downloaders": [],
+            "brush_tags": "刷流",
+            "cross_tags": "辅种",
+            "name_mode": "normalized",
+            "delete_files": True,
+            "protect_downloading": True,
+            "notify": True,
+        }
+
+    def get_page(self) -> List[dict]:
+        """返回插件详情页：状态提示 + 最近清理日志。"""
+        if not self._enabled:
+            return [
+                {"component": "VAlert",
+                 "props": {"type": "warning", "variant": "tonal",
+                           "text": "插件未启用，请先在配置中启用。"}}
+            ]
+        events = self.__load_events()
+        today = self.__today_stats()
+        content: List[dict] = [
+            {
+                "component": "VRow",
+                "content": [
+                    self.__card("今日删除刷流种子", str(today["deleted"]), "mdi-delete-outline", 6, 3),
+                    self.__card("今日清理辅种种子", str(today["cleaned"]), "mdi-playlist-remove", 6, 3),
+                    self.__card("监控刷流种子", str(len(self.__load_watch_states())), "mdi-database-check", 6, 3),
+                    self.__card("观察映射", str(len(self.__load_link_map())), "mdi-link-variant", 6, 3),
+                ],
+            }
+        ]
+        mode_text = "试运行（只记录不删除）" if self._dry_run else "正式删除"
+        content.append(
+            {
+                "component": "VAlert",
+                "props": {"type": "info" if self._dry_run else "success", "variant": "tonal",
+                          "text": f"当前模式：{mode_text}。刷流种子消失后，命中「辅种标签 + 标题匹配」的辅种种子会被记录"
+                                  f"{'并删除' if not self._dry_run else '待确认后删除'}。"},
+            }
+        )
+        if not events:
+            content.append(
+                {"component": "VAlert",
+                 "props": {"type": "info", "variant": "tonal", "text": "暂无清理事件。刷流种子被删除后这里会记录命中情况。"}}
+            )
+            return content
+        rows: List[dict] = []
+        for entry in reversed(events[-30:]):
+            cross_list = "、".join(
+                f"{item.get('downloader')}/{str(item.get('title') or '')[:24]}" for item in (entry.get("cross") or [])[:3]
+            )
+            rows.append({
+                "component": "tr",
+                "content": [
+                    {"component": "td", "text": str(entry.get("time") or "")[5:16]},
+                    {"component": "td", "text": str(entry.get("brush_title") or "")[:40]},
+                    {"component": "td", "text": cross_list or "无关联辅种种子"},
+                    {"component": "td",
+                     "text": ("试运行记录" if entry.get("dry_run") else ("已删除" if entry.get("deleted") else "未命中"))},
+                ],
+            })
+        content.append(
+            {
+                "component": "VCard",
+                "props": {"variant": "tonal", "class": "mt-3"},
+                "content": [
+                    {"component": "VCardTitle", "text": "最近清理事件"},
+                    {"component": "VTable", "props": {"density": "compact", "hover": True},
+                     "content": [
+                         {"component": "thead",
+                          "content": [{"component": "tr",
+                                       "content": [{"component": "th", "text": text}
+                                                   for text in ("时间", "刷流种子", "关联辅种种子", "结果")]}]},
+                         {"component": "tbody", "content": rows},
+                     ]},
+                ],
+            }
+        )
+        return content
+
+    def get_dashboard(self, key: str = "", **kwargs: Any) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[dict]]]:
+        """返回首页仪表板：清理统计与最近事件。"""
+        if not self.get_state():
+            return None
+        today = self.__today_stats()
+        content: List[dict] = [
+            {
+                "component": "VRow",
+                "content": [
+                    self.__card("今日删除刷流种子", str(today["deleted"]), "mdi-delete-outline", 6, 3),
+                    self.__card("今日清理辅种种子", str(today["cleaned"]), "mdi-playlist-remove", 6, 3),
+                    self.__card("监控刷流种子", str(len(self.__load_watch_states())), "mdi-database-check", 6, 3),
+                ],
+            }
+        ]
+        recent = self.__load_events()[-1:]
+        if recent:
+            entry = recent[0]
+            content.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-caption text-medium-emphasis mt-2"},
+                    "text": f"最近事件：{entry.get('time', '')[5:16]} 刷流种子「{str(entry.get('brush_title') or '')[:30]}」"
+                            f"消失，命中辅种种子 {len(entry.get('cross') or [])} 个（{'试运行' if entry.get('dry_run') else '已删除'}）",
+                }
+            )
+        return (
+            {"cols": 12, "sm": 6, "md": 6},
+            {"title": "刷流辅种联动清理", "subtitle": "刷流种子删除后自动清理关联辅种种子", "refresh": 300, "border": True},
+            content,
+        )
+
+    def stop_service(self) -> None:
+        """插件不持有私有后台资源，服务由宿主统一停止；可重复调用。"""
+        return None
+
+    def scan(self, **kwargs: Any) -> str:
+        """执行一轮扫描：检测刷流种子消失并清理关联辅种种子，返回汇总文本。"""
+        if not self.get_state():
+            return "插件未启用"
+        try:
+            return self.__run_scan()
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"刷流辅种联动清理：扫描失败 {err}", exc_info=True)
+            return f"扫描失败：{err}"
+
+    def __run_scan(self) -> str:
+        """扫描下载器并执行清理。"""
+        downloader_helper = DownloaderHelper()
+        services = downloader_helper.get_services()
+        if not services:
+            return "没有可用的下载器"
+        selected = {name: service for name, service in services.items()
+                    if not self._downloaders or name in self._downloaders}
+        if not selected:
+            return "配置的下载器不存在"
+        watch_states = self.__load_watch_states()
+        link_map = self.__load_link_map()
+        events = self.__load_events()
+
+        deleted_seeds: List[Dict[str, Any]] = []
+        # 本轮各下载器的刷流种子与辅种种子快照，用于关联匹配
+        brush_snapshot: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        cross_snapshot: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+        for name, service in selected.items():
+            instance = getattr(service, "instance", None)
+            if instance is None or instance.is_inactive():
+                logger.warning(f"刷流辅种联动清理：下载器 {name} 未连接，跳过本轮")
+                continue
+            torrents, error = instance.get_torrents()
+            if error or torrents is None:
+                logger.warning(f"刷流辅种联动清理：读取下载器 {name} 失败：{error}")
+                continue
+            dl_type = str(getattr(service, "type", "") or "")
+            brush_now: Dict[str, Dict[str, Any]] = {}
+            cross_now: Dict[str, Dict[str, Any]] = {}
+            for torrent in torrents:
+                if torrent is None:
+                    continue
+                tags = torrent_tags(torrent, dl_type)
+                info_hash = torrent_hash(torrent, dl_type)
+                if not info_hash:
+                    continue
+                title = torrent_title(torrent, dl_type)
+                record = {
+                    "title": title,
+                    "tags": tags,
+                    "state": torrent_state_text(torrent, dl_type),
+                    "complete": is_complete(torrent, dl_type),
+                }
+                if has_brush_tag(tags, self._brush_tags):
+                    brush_now[info_hash] = record
+                if has_cross_tag(tags, self._cross_tags):
+                    cross_now[info_hash] = record
+            brush_snapshot[name] = brush_now
+            cross_snapshot[name] = cross_now
+
+            known = watch_states.get(name) or {}
+            if not known:
+                # 首次见到该下载器：只建基线，不产生删除事件
+                watch_states[name] = brush_now
+                logger.info(f"刷流辅种联动清理：下载器 {name} 建立基线，监控刷流种子 {len(brush_now)} 个")
+                continue
+            for info_hash, record in known.items():
+                if info_hash not in brush_now:
+                    deleted_seeds.append({
+                        "downloader": name,
+                        "hash": info_hash,
+                        "title": record.get("title") or "",
+                        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    })
+            merged = dict(brush_now)
+            now_ts = time.time()
+            for info_hash, record in known.items():
+                if info_hash in brush_now:
+                    merged[info_hash]["last_seen"] = now_ts
+            watch_states[name] = merged
+
+        # 积累观察映射：当前在种的刷流种子与同标题辅种种子建立 hash 关联
+        for name, brush_now in brush_snapshot.items():
+            cross_now = cross_snapshot.get(name) or {}
+            for brush_hash, brush_record in brush_now.items():
+                entry = link_map.setdefault(brush_hash, {
+                    "title": brush_record.get("title") or "",
+                    "cross": {},
+                    "last_seen": time.time(),
+                })
+                entry["title"] = brush_record.get("title") or entry["title"]
+                entry["last_seen"] = time.time()
+                targets = entry.setdefault("cross", {})
+                for cross_hash, cross_record in cross_now.items():
+                    if titles_match(entry["title"], cross_record.get("title") or "", self._name_mode):
+                        bucket = targets.setdefault(name, [])
+                        if cross_hash not in bucket:
+                            bucket.append(cross_hash)
+
+        # 清理观察映射：只保留仍在监控或近 30 天见过的条目
+        cutoff = time.time() - _LINK_KEEP_DAYS * 86400
+        live_hashes: Set[str] = set()
+        for brush_now in brush_snapshot.values():
+            live_hashes.update(brush_now.keys())
+        pruned = {key: value for key, value in link_map.items()
+                  if key in live_hashes or float(value.get("last_seen") or 0) >= cutoff}
+        if len(pruned) > _LINK_MAX_ENTRIES:
+            ordered = sorted(pruned.items(), key=lambda item: float(item[1].get("last_seen") or 0))
+            pruned = dict(ordered[-_LINK_MAX_ENTRIES:])
+        link_map = pruned
+
+        # 处理每个被删除的刷流种子
+        summary_lines: List[str] = []
+        cleaned_total = 0
+        deleted_total = len(deleted_seeds)
+        for seed in deleted_seeds:
+            cleaned = self.__clean_cross_seeds(
+                seed=seed,
+                link_map=link_map,
+                cross_snapshot=cross_snapshot,
+            )
+            event_entry = {
+                "time": seed["time"],
+                "downloader": seed["downloader"],
+                "brush_hash": seed["hash"],
+                "brush_title": seed["title"],
+                "cross": cleaned["targets"],
+                "dry_run": self._dry_run,
+                "deleted": bool(cleaned["deleted_hashes"]),
+            }
+            events.append(event_entry)
+            if not cleaned["targets"]:
+                summary_lines.append(f"刷流种子「{seed['title'][:32]}」已删除，未发现关联辅种种子")
+                continue
+            state_text = "试运行记录" if self._dry_run else f"已删除 {len(cleaned['deleted_hashes'])} 个"
+            summary_lines.append(
+                f"刷流种子「{seed['title'][:32]}」已删除，命中辅种种子 "
+                f"{len(cleaned['targets'])} 个（{state_text}）"
+            )
+            cleaned_total += len(cleaned["deleted_hashes"])
+
+        # 裁剪事件日志
+        if len(events) > _MAX_EVENTS:
+            events = events[-_MAX_EVENTS:]
+
+        self.save_data("watch_states", watch_states)
+        self.save_data("link_map", link_map)
+        self.save_data("events", events)
+
+        summary = "\n".join(summary_lines) if summary_lines else "本轮无刷流种子被删除"
+        if self._notify and summary_lines:
+            self.post_message(
+                mtype=None,
+                title="【刷流辅种联动清理】",
+                text=summary,
+            )
+        logger.info(f"刷流辅种联动清理：本轮删除刷流种子 {deleted_total} 个，"
+                    f"{'记录' if self._dry_run else '清理'}辅种种子 {cleaned_total} 个")
+        return summary
+
+    def __clean_cross_seeds(
+        self,
+        seed: Dict[str, Any],
+        link_map: Dict[str, Any],
+        cross_snapshot: Dict[str, Dict[str, Dict[str, Any]]],
+    ) -> Dict[str, Any]:
+        """找出并删除因某个刷流种子而被下载的辅种种子。"""
+        targets: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+
+        def collect(downloader: str, info_hash: str) -> None:
+            key = f"{downloader}:{info_hash}"
+            if key in seen:
+                return
+            record = (cross_snapshot.get(downloader) or {}).get(info_hash)
+            if record is None:
+                return
+            if not has_cross_tag(record.get("tags") or [], self._cross_tags):
+                return
+            if self._protect_downloading and not record.get("complete", False):
+                return
+            seen.add(key)
+            targets.append({
+                "downloader": downloader,
+                "hash": info_hash,
+                "title": record.get("title") or "",
+            })
+
+        # 来源一：插件积累的观察映射（刷流种子 hash -> 辅种种子 hash）
+        entry = link_map.get(seed["hash"])
+        if entry:
+            for downloader, hashes in (entry.get("cross") or {}).items():
+                for info_hash in hashes:
+                    collect(downloader, info_hash)
+
+        # 来源二：标题匹配兜底（覆盖映射未建立前刷流种子就被删除的情况）
+        for downloader, cross_now in cross_snapshot.items():
+            for info_hash, record in cross_now.items():
+                if f"{downloader}:{info_hash}" in seen:
+                    continue
+                if titles_match(seed.get("title") or "", record.get("title") or "", self._name_mode):
+                    collect(downloader, info_hash)
+
+        deleted_hashes: List[str] = []
+        if targets and not self._dry_run:
+            by_downloader: Dict[str, List[str]] = {}
+            for target in targets:
+                by_downloader.setdefault(target["downloader"], []).append(target["hash"])
+            helper = DownloaderHelper()
+            for downloader, hashes in by_downloader.items():
+                service = helper.get_service(name=downloader)
+                instance = getattr(service, "instance", None) if service else None
+                if instance is None:
+                    continue
+                try:
+                    if instance.delete_torrents(ids=hashes, delete_file=self._delete_files):
+                        deleted_hashes.extend(hashes)
+                        logger.info(
+                            f"刷流辅种联动清理：删除辅种种子 {len(hashes)} 个"
+                            f"（刷流种子「{seed['title'][:32]}」）"
+                        )
+                except Exception as err:  # noqa: BLE001
+                    logger.error(f"刷流辅种联动清理：删除下载器 {downloader} 辅种种子失败：{err}")
+
+        return {"targets": targets, "deleted_hashes": deleted_hashes}
+
+    def __load_watch_states(self) -> Dict[str, Any]:
+        """读取刷流种子差量快照。"""
+        data = self.get_data("watch_states")
+        return data if isinstance(data, dict) else {}
+
+    def __load_link_map(self) -> Dict[str, Any]:
+        """读取刷流种子到辅种种子的观察映射。"""
+        data = self.get_data("link_map")
+        return data if isinstance(data, dict) else {}
+
+    def __load_events(self) -> List[Dict[str, Any]]:
+        """读取清理事件日志。"""
+        data = self.get_data("events")
+        return data if isinstance(data, list) else []
+
+    def __today_stats(self) -> Dict[str, int]:
+        """统计今天删除的刷流种子数与清理的辅种种子数。"""
+        today = time.strftime("%Y-%m-%d")
+        deleted = 0
+        cleaned = 0
+        for entry in self.__load_events():
+            if str(entry.get("time") or "").startswith(today):
+                deleted += 1
+                cleaned += len(entry.get("cross") or [])
+        return {"deleted": deleted, "cleaned": cleaned}
+
+    @staticmethod
+    def __card(title: str, value: str, icon: str, cols: int, md: int) -> Dict[str, Any]:
+        """构造一个统计卡片元素。"""
+        return {
+            "component": "VCol",
+            "props": {"cols": cols, "md": md},
+            "content": [
+                {
+                    "component": "VCard",
+                    "props": {"variant": "tonal"},
+                    "content": [
+                        {"component": "VCardTitle", "text": title},
+                        {"component": "VCardText",
+                         "content": [{"component": "VIcon", "props": {"icon": icon}}],
+                         "props": {"class": "d-flex align-center justify-center pb-2"}},
+                        {"component": "VCardText",
+                         "props": {"class": "text-h5 text-center"},
+                         "text": value},
+                    ],
+                }
+            ],
+        }
+
+    @staticmethod
+    def __bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
+        """把配置值限制为闭区间内的整数。"""
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(minimum, min(maximum, number))
