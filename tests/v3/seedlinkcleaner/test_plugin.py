@@ -172,6 +172,7 @@ torrent_progress = _seedlinkcleaner.torrent_progress
 torrent_tags = _seedlinkcleaner.torrent_tags
 torrent_title = _seedlinkcleaner.torrent_title
 titles_match = _seedlinkcleaner.titles_match
+torrent_uploaded = _seedlinkcleaner.torrent_uploaded
 extract_site = _seedlinkcleaner.extract_site
 extract_site_from_tags = _seedlinkcleaner.extract_site_from_tags
 
@@ -179,12 +180,14 @@ extract_site_from_tags = _seedlinkcleaner.extract_site_from_tags
 class _FakeTorrent:
     """qBittorrent 风格的种子桩：字段同时支持属性与 dict 访问。"""
 
-    def __init__(self, hash: str, name: str, tags: str, state: str = "uploading", progress: float = 1.0):
+    def __init__(self, hash: str, name: str, tags: str, state: str = "uploading", progress: float = 1.0,
+                 uploaded: Any = None):
         self.hash = hash
         self.name = name
         self.tags = tags
         self.state = state
         self.progress = progress
+        self.uploaded = uploaded
 
     def get(self, key: str, default: Any = None) -> Any:
         return getattr(self, key, default)
@@ -525,6 +528,104 @@ def test_page_lists_monitored_seeds_with_cross_children() -> None:
         return False
 
     assert _has_warning_color(page)
+
+
+def test_uploaded_reading_handles_shapes_and_missing() -> None:
+    """上传量读取：qBittorrent dict 字段、Tr 属性字段、缺失与负值按 0 计。"""
+    qbit = _FakeTorrent("a", "t", "", uploaded=1073741824)
+    assert torrent_uploaded(qbit, "qbittorrent") == 1073741824
+    tr = _FakeTorrent("a", "t", "")
+    tr.uploaded = 536870912
+    assert torrent_uploaded(tr, "transmission") == 536870912
+    missing = _FakeTorrent("a", "t", "")
+    assert torrent_uploaded(missing, "qbittorrent") == 0
+    negative = _FakeTorrent("a", "t", "", uploaded=-5)
+    assert torrent_uploaded(negative, "qbittorrent") == 0
+
+
+def test_scan_records_cross_uploaded_and_accumulates_total() -> None:
+    """正式删除时：事件记录单条流量，累计总量跨事件累加并持久化。"""
+    gb = 1024 ** 3
+    brush1 = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    cross1 = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种", uploaded=3 * gb)
+    plugin = _make_plugin("qbit", [brush1, cross1], dry_run=False)
+    plugin.scan()
+    assert "uploaded_total" not in plugin._stub_data
+
+    # 刷流种子一被删，辅种种子被清理，累计 3 GB
+    _set_torrents(plugin, [cross1])
+    summary = plugin.scan()
+    assert "刷出流量 3.00 GB" in summary
+    events = plugin._stub_data["events"]
+    assert events[-1]["cross"][0]["uploaded"] == 3 * gb
+    assert events[-1]["cross_uploaded"] == 3 * gb
+    assert plugin._stub_data["uploaded_total"] == 3 * gb
+
+    # 再来一轮，累计到 4 GB
+    brush2 = _FakeTorrent("brush2", "Show【HDS】2025", "刷流-HDS")
+    cross2 = _FakeTorrent("cross2", "Show 2025", "已整理,辅种", uploaded=1 * gb)
+    _set_torrents(plugin, [brush2, cross2])
+    plugin.scan()
+    _set_torrents(plugin, [cross2])
+    plugin.scan()
+    assert plugin._stub_data["uploaded_total"] == 4 * gb
+    assert plugin._stub_data["events"][-1]["cross_uploaded"] == 1 * gb
+
+
+def test_dry_run_records_uploaded_without_accumulating() -> None:
+    """试运行：事件记录流量，但不计入累计总量。"""
+    gb = 1024 ** 3
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    cross = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种", uploaded=2 * gb)
+    plugin = _make_plugin("qbit", [brush, cross], dry_run=True)
+    plugin.scan()
+    _set_torrents(plugin, [cross])
+    summary = plugin.scan()
+    assert "试运行记录" in summary
+    events = plugin._stub_data["events"]
+    assert events[-1]["cross_uploaded"] == 2 * gb
+    assert plugin._stub_data.get("uploaded_total", 0) == 0
+    assert _service(plugin).instance.deleted_calls == []
+
+
+def test_reset_clears_uploaded_total() -> None:
+    """数据重置应一并清空累计流量。"""
+    plugin = SeedLinkCleaner()
+    plugin._stub_data = {"uploaded_total": 12345, "events": [{"a": 1}]}
+    plugin._stub_config = {}
+    plugin.init_plugin({"enabled": True, "reset": True})
+    assert "uploaded_total" not in plugin._stub_data
+
+
+def test_page_shows_cumulative_uploaded_card() -> None:
+    """详情页应展示「辅种累计刷出流量」卡片与事件流量列。"""
+    gb = 1024 ** 3
+    plugin = SeedLinkCleaner()
+    plugin._stub_data = {
+        "events": [{
+            "time": "2026-12-19 10:00:00", "downloader": "qbit",
+            "brush_title": "Movie【M-Team】2024", "cross": [],
+            "cross_uploaded": 5 * gb, "dry_run": False, "deleted": True,
+        }],
+        "uploaded_total": 5 * gb,
+    }
+    plugin._enabled = True
+    page = plugin.get_page()
+
+    def _collect(items):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if "text" in item:
+                yield str(item["text"])
+            for key in ("content",):
+                if isinstance(item.get(key), list):
+                    yield from _collect(item[key])
+
+    texts = list(_collect(page))
+    assert any("辅种累计刷出流量" in text for text in texts)
+    assert any("5.00 GB" in text for text in texts)
+    assert any("刷出流量" in text for text in texts)
 
 
 def main() -> int:

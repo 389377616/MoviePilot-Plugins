@@ -36,6 +36,8 @@ _LINK_MAX_ENTRIES = 1000
 _SNAPSHOT_KEEP_DAYS = 30
 # 事件日志保留条数
 _MAX_EVENTS = 200
+# 字节数转 GB 的除数
+_GB = 1024 ** 3
 # 标题归一化：去掉【站点】/[站点]/（站点）等括注段
 _BRACKET_PATTERN = re.compile(r"[【\[][^】\]]*[】\]]|[（(][^）)]*[）)]")
 # 标题模式
@@ -147,6 +149,22 @@ def torrent_state_text(torrent: Any, dl_type: str) -> str:
         return ""
 
 
+def torrent_uploaded(torrent: Any, dl_type: str) -> int:
+    """读取种子累计上传字节数（qBittorrent info.uploaded / Tr 的 uploaded 字段）；
+    读不到或为负时返回 0。用于统计辅种种子被删除前刷出的流量。"""
+    try:
+        if dl_type == "qbittorrent":
+            value = torrent.get("uploaded")
+        else:
+            value = getattr(torrent, "uploaded", None)
+        if value is None:
+            return 0
+        number = float(value)
+        return int(number) if number > 0 else 0
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
 def is_complete(torrent: Any, dl_type: str) -> bool:
     """判断种子是否已下载完成（做种或已完成校验）。"""
     progress = torrent_progress(torrent, dl_type)
@@ -182,6 +200,7 @@ class StatusData(BaseModel):
     events: int
     today_deleted: int
     today_cleaned: int
+    today_uploaded: int
 
 
 class EventItem(BaseModel):
@@ -191,6 +210,7 @@ class EventItem(BaseModel):
     downloader: str
     brush_title: str
     cross_count: int
+    cross_uploaded: int
     dry_run: bool
     deleted: bool
 
@@ -203,7 +223,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.8.2"
+    plugin_version = "1.9.0"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -328,6 +348,7 @@ class SeedLinkCleaner(_PluginBase):
                 events=len(self.__load_events()),
                 today_deleted=stats["deleted"],
                 today_cleaned=stats["cleaned"],
+                today_uploaded=stats["uploaded"],
             ),
         )
 
@@ -340,6 +361,7 @@ class SeedLinkCleaner(_PluginBase):
                 downloader=str(entry.get("downloader") or ""),
                 brush_title=str(entry.get("brush_title") or ""),
                 cross_count=len(entry.get("cross") or []),
+                cross_uploaded=int(entry.get("cross_uploaded") or 0),
                 dry_run=bool(entry.get("dry_run")),
                 deleted=bool(entry.get("deleted")),
             ))
@@ -534,16 +556,24 @@ class SeedLinkCleaner(_PluginBase):
             ]
         events = self.__load_events()
         today = self.__today_stats()
+        cumulative = self.__load_uploaded_total()
         content: List[dict] = [
             {
                 "component": "VRow",
                 "content": [
-                    self.__card("今日删除刷流种子", str(today["deleted"]), "mdi-delete-outline", 6, 3),
-                    self.__card("今日清理辅种种子", str(today["cleaned"]), "mdi-playlist-remove", 6, 3),
-                    self.__card("监控刷流种子", str(self.__watched_seed_count()), "mdi-database-check", 6, 3),
-                    self.__card("监控辅种种子", str(self.__load_cross_count()), "mdi-link-variant", 6, 3),
+                    self.__card("今日删除刷流种子", str(today["deleted"]), "mdi-delete-outline", 4, 2),
+                    self.__card("今日清理辅种种子", str(today["cleaned"]), "mdi-playlist-remove", 4, 2),
+                    self.__card("今日辅种刷出流量", f"{today['uploaded'] / _GB:.2f} GB", "mdi-cloud-upload-outline", 4, 2),
                 ],
-            }
+            },
+            {
+                "component": "VRow",
+                "content": [
+                    self.__card("辅种累计刷出流量", f"{cumulative / _GB:.2f} GB", "mdi-cloud-outline", 4, 2),
+                    self.__card("监控刷流种子", str(self.__watched_seed_count()), "mdi-database-check", 4, 2),
+                    self.__card("监控辅种种子", str(self.__load_cross_count()), "mdi-link-variant", 4, 2),
+                ],
+            },
         ]
         mode_text = "试运行（只记录不删除）" if self._dry_run else "正式删除"
         content.append(
@@ -551,7 +581,8 @@ class SeedLinkCleaner(_PluginBase):
                 "component": "VAlert",
                 "props": {"type": "info" if self._dry_run else "success", "variant": "tonal",
                           "text": f"当前模式：{mode_text}。刷流种子消失后，命中「辅种关键词 + 标题匹配」的辅种种子会被记录"
-                                  f"{'并删除' if not self._dry_run else '待确认后删除'}。"},
+                                  f"{'并删除' if not self._dry_run else '待确认后删除'}。"
+                                  f"辅种种子删除前会读取其累计上传量，全部累计后共刷出流量 {cumulative / _GB:.2f} GB。"},
             }
         )
         # 监控中的种子列表：刷流种子行 + 其名下当前在场的辅种种子子行（缩进样式区分），全量显示
@@ -628,12 +659,15 @@ class SeedLinkCleaner(_PluginBase):
             cross_list = "、".join(
                 f"{item.get('downloader')}/{str(item.get('title') or '')[:24]}" for item in (entry.get("cross") or [])[:3]
             )
+            event_uploaded = int(entry.get("cross_uploaded") or 0)
+            traffic_text = f"{event_uploaded / _GB:.2f} GB" if event_uploaded > 0 else "—"
             rows.append({
                 "component": "tr",
                 "content": [
                     {"component": "td", "text": str(entry.get("time") or "")[5:16]},
                     {"component": "td", "text": str(entry.get("brush_title") or "")[:40]},
                     {"component": "td", "text": cross_list or "无关联辅种种子"},
+                    {"component": "td", "text": traffic_text},
                     {"component": "td",
                      "text": ("试运行记录" if entry.get("dry_run") else ("已删除" if entry.get("deleted") else "未命中"))},
                 ],
@@ -649,7 +683,7 @@ class SeedLinkCleaner(_PluginBase):
                          {"component": "thead",
                           "content": [{"component": "tr",
                                        "content": [{"component": "th", "text": text}
-                                                   for text in ("时间", "刷流种子", "关联辅种种子", "结果")]}]},
+                                                   for text in ("时间", "刷流种子", "关联辅种种子", "刷出流量", "结果")]}]},
                          {"component": "tbody", "content": rows},
                      ]},
                 ],
@@ -724,6 +758,7 @@ class SeedLinkCleaner(_PluginBase):
                 "content": [
                     self.__card("今日删除刷流种子", str(today["deleted"]), "mdi-delete-outline", 6, 3),
                     self.__card("今日清理辅种种子", str(today["cleaned"]), "mdi-playlist-remove", 6, 3),
+                    self.__card("辅种累计刷出流量", f"{self.__load_uploaded_total() / _GB:.2f} GB", "mdi-cloud-upload-outline", 6, 3),
                     self.__card("监控刷流种子", str(self.__watched_seed_count()), "mdi-database-check", 6, 3),
                 ],
             }
@@ -731,12 +766,14 @@ class SeedLinkCleaner(_PluginBase):
         recent = self.__load_events()[-1:]
         if recent:
             entry = recent[0]
+            event_uploaded = int(entry.get("cross_uploaded") or 0)
+            traffic_text = f"，刷出流量 {event_uploaded / _GB:.2f} GB" if event_uploaded > 0 else ""
             content.append(
                 {
                     "component": "div",
                     "props": {"class": "text-caption text-medium-emphasis mt-2"},
                     "text": f"最近事件：{entry.get('time', '')[5:16]} 刷流种子「{str(entry.get('brush_title') or '')[:30]}」"
-                            f"消失，命中辅种种子 {len(entry.get('cross') or [])} 个（{'试运行' if entry.get('dry_run') else '已删除'}）",
+                            f"消失，命中辅种种子 {len(entry.get('cross') or [])} 个（{'试运行' if entry.get('dry_run') else '已删除'}）{traffic_text}",
                 }
             )
         return (
@@ -778,7 +815,7 @@ class SeedLinkCleaner(_PluginBase):
 
     def __reset_runtime_data(self, config: Dict[str, Any]) -> None:
         """数据重置：清空插件扫到的全部种子记录（监控基线、配对映射、事件日志），下次扫描重新建立基线。"""
-        for key in ("watch_states", "link_map", "events", "cross_count", "cross_present"):
+        for key in ("watch_states", "link_map", "events", "cross_count", "cross_present", "uploaded_total"):
             try:
                 self.del_data(key)
             except Exception:  # noqa: BLE001
@@ -852,6 +889,7 @@ class SeedLinkCleaner(_PluginBase):
                     "tags": tags,
                     "state": torrent_state_text(torrent, dl_type),
                     "complete": is_complete(torrent, dl_type),
+                    "uploaded": torrent_uploaded(torrent, dl_type),
                 }
                 if has_brush_tag(tags, self._brush_keyword):
                     brush_now[info_hash] = record
@@ -953,6 +991,7 @@ class SeedLinkCleaner(_PluginBase):
         # 处理每个被删除的刷流种子
         summary_lines: List[str] = []
         cleaned_total = 0
+        uploaded_total = self.__load_uploaded_total()
         deleted_total = len(deleted_seeds)
         for seed in deleted_seeds:
             cleaned = self.__clean_cross_seeds(
@@ -960,12 +999,14 @@ class SeedLinkCleaner(_PluginBase):
                 link_map=link_map,
                 cross_snapshot=cross_snapshot,
             )
+            cross_uploaded = sum(int(item.get("uploaded") or 0) for item in cleaned["targets"])
             event_entry = {
                 "time": seed["time"],
                 "downloader": seed["downloader"],
                 "brush_hash": seed["hash"],
                 "brush_title": seed["title"],
                 "cross": cleaned["targets"],
+                "cross_uploaded": cross_uploaded,
                 "dry_run": self._dry_run,
                 "deleted": bool(cleaned["deleted_hashes"]),
             }
@@ -973,10 +1014,13 @@ class SeedLinkCleaner(_PluginBase):
             if not cleaned["targets"]:
                 summary_lines.append(f"刷流种子「{seed['title'][:32]}」已删除，未发现关联辅种种子")
                 continue
+            if not self._dry_run and cleaned["deleted_hashes"]:
+                uploaded_total += cross_uploaded
             state_text = "试运行记录" if self._dry_run else f"已删除 {len(cleaned['deleted_hashes'])} 个"
+            traffic_text = f"，刷出流量 {cross_uploaded / _GB:.2f} GB" if cross_uploaded > 0 else ""
             summary_lines.append(
                 f"刷流种子「{seed['title'][:32]}」已删除，命中辅种种子 "
-                f"{len(cleaned['targets'])} 个（{state_text}）"
+                f"{len(cleaned['targets'])} 个（{state_text}{traffic_text}）"
             )
             cleaned_total += len(cleaned["deleted_hashes"])
 
@@ -989,6 +1033,9 @@ class SeedLinkCleaner(_PluginBase):
         self.save_data("events", events)
         self.save_data("cross_count", cross_seen_total)
         self.save_data("cross_present", cross_present)
+        if cleaned_total > 0 and not self._dry_run:
+            # 只有真正删除过辅种种子才写入累计流量，试运行一轮不计入
+            self.save_data("uploaded_total", uploaded_total)
 
         summary = "\n".join(summary_lines) if summary_lines else "本轮无刷流种子被删除"
         if self._notify and summary_lines:
@@ -998,7 +1045,8 @@ class SeedLinkCleaner(_PluginBase):
                 text=summary,
             )
         logger.info(f"刷流辅种联动清理：本轮删除刷流种子 {deleted_total} 个，"
-                    f"{'记录' if self._dry_run else '清理'}辅种种子 {cleaned_total} 个")
+                    f"{'记录' if self._dry_run else '清理'}辅种种子 {cleaned_total} 个，"
+                    f"累计辅种刷出流量 {uploaded_total / _GB:.2f} GB")
         return summary
 
     def __clean_cross_seeds(
@@ -1027,6 +1075,7 @@ class SeedLinkCleaner(_PluginBase):
                 "downloader": downloader,
                 "hash": info_hash,
                 "title": record.get("title") or "",
+                "uploaded": int(record.get("uploaded") or 0),
             })
 
         # 来源一：插件积累的观察映射（刷流种子 hash -> 辅种种子 hash）
@@ -1108,21 +1157,31 @@ class SeedLinkCleaner(_PluginBase):
         data = self.get_data("cross_present")
         return data if isinstance(data, dict) else {}
 
+    def __load_uploaded_total(self) -> int:
+        """读取累计辅种刷出流量（字节）。"""
+        data = self.get_data("uploaded_total")
+        try:
+            return int(data)
+        except (TypeError, ValueError):
+            return 0
+
     def __load_events(self) -> List[Dict[str, Any]]:
         """读取清理事件日志。"""
         data = self.get_data("events")
         return data if isinstance(data, list) else []
 
     def __today_stats(self) -> Dict[str, int]:
-        """统计今天删除的刷流种子数与清理的辅种种子数。"""
+        """统计今天删除的刷流种子数、清理的辅种种子数与刷出流量。"""
         today = time.strftime("%Y-%m-%d")
         deleted = 0
         cleaned = 0
+        uploaded = 0
         for entry in self.__load_events():
             if str(entry.get("time") or "").startswith(today):
                 deleted += 1
                 cleaned += len(entry.get("cross") or [])
-        return {"deleted": deleted, "cleaned": cleaned}
+                uploaded += int(entry.get("cross_uploaded") or 0)
+        return {"deleted": deleted, "cleaned": cleaned, "uploaded": uploaded}
 
     @staticmethod
     def __card(title: str, value: str, icon: str, cols: int, md: int) -> Dict[str, Any]:
