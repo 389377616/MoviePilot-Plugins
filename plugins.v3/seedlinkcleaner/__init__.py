@@ -223,7 +223,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.9.0"
+    plugin_version = "1.9.1"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -993,6 +993,7 @@ class SeedLinkCleaner(_PluginBase):
         cleaned_total = 0
         uploaded_total = self.__load_uploaded_total()
         deleted_total = len(deleted_seeds)
+        handled_hashes: Set[str] = set()
         for seed in deleted_seeds:
             cleaned = self.__clean_cross_seeds(
                 seed=seed,
@@ -1023,6 +1024,31 @@ class SeedLinkCleaner(_PluginBase):
                 f"{len(cleaned['targets'])} 个（{state_text}{traffic_text}）"
             )
             cleaned_total += len(cleaned["deleted_hashes"])
+            handled_hashes.update(cleaned["deleted_hashes"])
+
+        # 孤儿回收：只有辅种、刷流伙伴已确认消失的异常种子（晚到/上轮失败/受保护后完成）
+        orphan_lines, orphan_targets, orphan_deleted = self.__reap_orphan_cross_seeds(
+            link_map=link_map,
+            brush_snapshot=brush_snapshot,
+            cross_snapshot=cross_snapshot,
+            handled_hashes=handled_hashes,
+        )
+        if orphan_targets:
+            events.append({
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "downloader": orphan_targets[0].get("downloader") or "",
+                "brush_hash": "",
+                "brush_title": "（孤儿回收：只有辅种，刷流伙伴已消失）",
+                "cross": orphan_targets,
+                "cross_uploaded": sum(int(item.get("uploaded") or 0) for item in orphan_targets),
+                "dry_run": self._dry_run,
+                "deleted": not self._dry_run,
+            })
+            if orphan_deleted:
+                # 孤儿真正被删除的流量同样计入累计
+                uploaded_total += sum(int(item.get("uploaded") or 0)
+                                      for item in orphan_targets
+                                      if item.get("hash") in orphan_deleted)
 
         # 裁剪事件日志
         if len(events) > _MAX_EVENTS:
@@ -1033,12 +1059,12 @@ class SeedLinkCleaner(_PluginBase):
         self.save_data("events", events)
         self.save_data("cross_count", cross_seen_total)
         self.save_data("cross_present", cross_present)
-        if cleaned_total > 0 and not self._dry_run:
-            # 只有真正删除过辅种种子才写入累计流量，试运行一轮不计入
+        if cleaned_total > 0 or orphan_deleted:
+            # 只有真正删除过辅种种子（联动或孤儿回收）才写入累计流量，试运行不计入
             self.save_data("uploaded_total", uploaded_total)
 
-        summary = "\n".join(summary_lines) if summary_lines else "本轮无刷流种子被删除"
-        if self._notify and summary_lines:
+        summary = "\n".join(summary_lines + orphan_lines) if (summary_lines or orphan_lines) else "本轮无刷流种子被删除"
+        if self._notify and (summary_lines or orphan_lines):
             self.post_message(
                 mtype=None,
                 title="【刷流辅种联动清理】",
@@ -1046,6 +1072,7 @@ class SeedLinkCleaner(_PluginBase):
             )
         logger.info(f"刷流辅种联动清理：本轮删除刷流种子 {deleted_total} 个，"
                     f"{'记录' if self._dry_run else '清理'}辅种种子 {cleaned_total} 个，"
+                    f"回收孤儿辅种种子 {len(orphan_targets)} 个，"
                     f"累计辅种刷出流量 {uploaded_total / _GB:.2f} GB")
         return summary
 
@@ -1096,26 +1123,87 @@ class SeedLinkCleaner(_PluginBase):
 
         deleted_hashes: List[str] = []
         if targets and not self._dry_run:
-            by_downloader: Dict[str, List[str]] = {}
-            for target in targets:
-                by_downloader.setdefault(target["downloader"], []).append(target["hash"])
-            helper = DownloaderHelper()
-            for downloader, hashes in by_downloader.items():
-                service = helper.get_service(name=downloader)
-                instance = getattr(service, "instance", None) if service else None
-                if instance is None:
-                    continue
-                try:
-                    if instance.delete_torrents(ids=hashes, delete_file=self._delete_files):
-                        deleted_hashes.extend(hashes)
-                        logger.info(
-                            f"刷流辅种联动清理：删除辅种种子 {len(hashes)} 个"
-                            f"（刷流种子「{seed['title'][:32]}」）"
-                        )
-                except Exception as err:  # noqa: BLE001
-                    logger.error(f"刷流辅种联动清理：删除下载器 {downloader} 辅种种子失败：{err}")
+            deleted_hashes = self.__delete_cross_targets(targets)
 
         return {"targets": targets, "deleted_hashes": deleted_hashes}
+
+    def __delete_cross_targets(self, targets: List[Dict[str, Any]]) -> List[str]:
+        """按下载器分组删除辅种种子，返回成功删除的 hash 列表。"""
+        by_downloader: Dict[str, List[str]] = {}
+        for target in targets:
+            by_downloader.setdefault(target["downloader"], []).append(target["hash"])
+        deleted_hashes: List[str] = []
+        helper = DownloaderHelper()
+        for downloader, hashes in by_downloader.items():
+            service = helper.get_service(name=downloader)
+            instance = getattr(service, "instance", None) if service else None
+            if instance is None:
+                continue
+            try:
+                if instance.delete_torrents(ids=hashes, delete_file=self._delete_files):
+                    deleted_hashes.extend(hashes)
+                    logger.info(f"刷流辅种联动清理：删除辅种种子 {len(hashes)} 个")
+            except Exception as err:  # noqa: BLE001
+                logger.error(f"刷流辅种联动清理：删除下载器 {downloader} 辅种种子失败：{err}")
+        return deleted_hashes
+
+    def __reap_orphan_cross_seeds(
+        self,
+        link_map: Dict[str, Any],
+        brush_snapshot: Dict[str, Dict[str, Dict[str, Any]]],
+        cross_snapshot: Dict[str, Dict[str, Dict[str, Any]]],
+        handled_hashes: Set[str] = set(),
+    ) -> Tuple[List[str], List[Dict[str, Any]], List[str]]:
+        """回收孤儿辅种种子：刷流伙伴已确认消失、只剩辅种种子的异常种子。
+
+        成因：辅种种子晚到（刷流删种后 IYUU 才下载）、上轮清理异常失败、
+        或下载未完成时被保护开关跳过。每轮扫描都会复查这类种子，
+        晚到的孤儿在后续轮次被回收，不必等下一轮清理窗口。
+        判定与联动清理一致：标签含辅种关键词 + 标题与已消失刷流种子匹配，双条件防误删。
+        handled_hashes 排除本轮联动清理已处理的目标，避免同一批种子重复计数。
+        返回 (摘要行, 已处理目标, 成功删除的 hash)；试运行只记录不删除，
+        受保护未完成的只提示不删除。
+        """
+        live_hashes: Set[str] = set()
+        for brush_now in brush_snapshot.values():
+            live_hashes.update(brush_now.keys())
+        dead_entries = [item for item in link_map.items() if item[0] not in live_hashes]
+
+        lines: List[str] = []
+        targets: List[Dict[str, Any]] = []
+        for name, cross_now in cross_snapshot.items():
+            for cross_hash, record in cross_now.items():
+                if cross_hash in handled_hashes:
+                    continue
+                if not has_cross_tag(record.get("tags") or [], self._cross_keyword):
+                    continue
+                title = record.get("title") or ""
+                partner = next((entry for brush_hash, entry in dead_entries
+                                if titles_match(entry.get("title") or "", title, "normalized")), None)
+                if partner is None:
+                    continue
+                uploaded = int(record.get("uploaded") or 0)
+                target = {
+                    "downloader": name,
+                    "hash": cross_hash,
+                    "title": title,
+                    "uploaded": uploaded,
+                }
+                if self._protect_downloading and not record.get("complete", False):
+                    lines.append(
+                        f"[孤儿] {title}（{name}，未完成受保护暂不清理，"
+                        f"{uploaded / _GB:.2f} GB）"
+                    )
+                    continue
+                targets.append(target)
+                state_text = "试运行记录" if self._dry_run else "已清理"
+                lines.append(
+                    f"[孤儿] {title}（{name}，{state_text}，{uploaded / _GB:.2f} GB）"
+                )
+        deleted_hashes: List[str] = []
+        if targets and not self._dry_run:
+            deleted_hashes = self.__delete_cross_targets(targets)
+        return lines, targets, deleted_hashes
 
     def __site_names(self) -> List[str]:
         """读取 MoviePilot 站点名单，用于标签站点名精确匹配；失败时返回空列表。"""

@@ -628,6 +628,64 @@ def test_page_shows_cumulative_uploaded_card() -> None:
     assert any("刷出流量" in text for text in texts)
 
 
+def test_orphan_cross_seed_reaped_when_arrives_after_brush_deleted() -> None:
+    """孤儿回收：辅种种子在刷流种子删后才晚到，下一轮扫描应回收并计入累计流量。"""
+    gb = 1024 ** 3
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    cross = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种", uploaded=2 * gb)
+    plugin = _make_plugin("qbit", [brush, cross], dry_run=False)
+    plugin.scan()
+    # 刷流种子与辅种种子同时消失（联动清理窗口内没有辅种）
+    _set_torrents(plugin, [])
+    plugin.scan()
+    assert plugin._stub_data["events"][-1]["cross"] == []
+    # 辅种种子晚到：只剩孤儿
+    _set_torrents(plugin, [cross])
+    summary = plugin.scan()
+    assert "[孤儿]" in summary
+    assert "已清理" in summary
+    assert _service(plugin).instance.deleted_calls[-1]["ids"] == ["cross1"]
+    events = plugin._stub_data["events"]
+    assert "（孤儿回收：只有辅种，刷流伙伴已消失）" in events[-1]["brush_title"]
+    assert events[-1]["cross_uploaded"] == 2 * gb
+    assert plugin._stub_data["uploaded_total"] == 2 * gb
+
+
+def test_orphan_cross_seed_protected_when_incomplete_then_reaped() -> None:
+    """孤儿回收：未完成的孤儿受保护只提示，完成后下一轮回收。"""
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    downloading = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种", progress=0.4)
+    plugin = _make_plugin("qbit", [brush, downloading], dry_run=False)
+    plugin.scan()
+    # 刷流消失，孤儿还在下载中：受保护只提示不删除
+    _set_torrents(plugin, [downloading])
+    summary = plugin.scan()
+    assert "[孤儿]" in summary
+    assert "受保护暂不清理" in summary
+    assert _service(plugin).instance.deleted_calls == []
+    # 下载完成后：下一轮回收
+    complete = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种", progress=1.0)
+    _set_torrents(plugin, [complete])
+    summary = plugin.scan()
+    assert "[孤儿]" in summary
+    assert "已清理" in summary
+    assert _service(plugin).instance.deleted_calls[-1]["ids"] == ["cross1"]
+
+
+def test_orphan_cross_seed_dry_run_records_without_deleting() -> None:
+    """试运行：孤儿只记录不删除。"""
+    brush = _FakeTorrent("brush1", "Movie【M-Team】2024", "刷流-聆音")
+    cross = _FakeTorrent("cross1", "Movie 2024", "已整理,辅种")
+    plugin = _make_plugin("qbit", [brush, cross], dry_run=True)
+    plugin.scan()
+    _set_torrents(plugin, [cross])
+    summary = plugin.scan()
+    assert "[孤儿]" in summary
+    assert "试运行记录" in summary
+    assert _service(plugin).instance.deleted_calls == []
+    assert plugin._stub_data.get("uploaded_total", 0) == 0
+
+
 def main() -> int:
     """以普通脚本方式运行全部测试。"""
     tests = [
