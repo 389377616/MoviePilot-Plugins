@@ -7,7 +7,7 @@
 
 - 仓库：https://github.com/389377616/MoviePilot-Plugins（GitHub 账号 389377616）
 - 宿主：MoviePilot V3（`>=3.0.0`）。插件目录 `plugins.v3/<插件名>/`，主类即插件名，索引键同插件名。
-- 唯一插件：SeedLinkCleaner（刷流辅种联动清理），当前 v1.9.0，main 分支 HEAD 6ffeb29。
+- 唯一插件：SeedLinkCleaner（刷流辅种联动清理），当前 v1.9.1，main 分支 HEAD bedb948。
 - 本地工作区：`E:\MoviePilot-Plugins`。
 
 ## 发版固定流程（每次迭代照此执行）
@@ -16,7 +16,7 @@
 2. 同步 `package.v3.json`：三处版本号必须一致（`plugin_version` / 索引 `version` / `history` 顶部新增条目）
 3. 更新插件 README 与仓库根 README 的版本/说明
 4. `python -m compileall plugins.v3/seedlinkcleaner` 通过
-5. `python tests/v3/seedlinkcleaner/test_plugin.py` 全绿（当前 25 用例，桩模块注入 app.* 宿主依赖）
+5. `python tests/v3/seedlinkcleaner/test_plugin.py` 全绿（当前 28 用例，桩模块注入 app.* 宿主依赖）
 6. `git add` 相关文件 + commit
 7. `Compress-Archive` 打 zip 到 `.ref/`；同时打不带版本名的 tgz（`seedlinkcleaner.tgz`，直链安装地址 `https://github.com/389377616/MoviePilot-Plugins/releases/latest/download/seedlinkcleaner.tgz`）
 8. `git -c http.proxy=http://127.0.0.1:7890 push`（代理端口以本机实际监听为准，remote 已内嵌 PAT）
