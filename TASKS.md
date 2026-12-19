@@ -2,15 +2,16 @@
 
 ## 进行中
 
-- （无）SeedLinkCleaner v1.8.2 已完整交付，等待用户新需求（UI 调整 / 新功能）。
+- （无）SeedLinkCleaner v1.9.0 已完整交付（推送+Release+测试全绿），等待用户新需求（UI 调整 / 新功能）。
 
 ## 待办
 
-- [ ] **下次发版补 tgz 资产**（规则 efae7434）：Release 除版本 zip 外必须加不带版本名的 `seedlinkcleaner.tgz`，直链安装地址 `https://github.com/389377616/MoviePilot-Plugins/releases/latest/download/seedlinkcleaner.tgz`。v1.8.2 时只发了 zip，下次迭代发版时一并补上（新 Release 或更新现有 Release 资产均可）。
-- [ ] 用户提新需求后按固定流程执行：改 `__init__.py` → 同步 package.v3.json 三处版本号 → README → compileall + 测试全绿 → commit → zip+tzg 打包 `.ref/` → git push（代理 127.0.0.1:7890）→ Python urllib 建 Release（Tag `SeedLinkCleaner_v版本号`）。
+- [x] ~~下次发版补 tgz 资产（规则 efae7434）~~：v1.9.0 Release 已含 seedlinkcleaner.tgz（44808 bytes），直链安装地址 https://github.com/389377616/MoviePilot-Plugins/releases/latest/download/seedlinkcleaner.tgz 已生效。
+- [ ] 用户提新需求后按固定流程执行：改 `__init__.py` → 同步 package.v3.json 三处版本号 → README → compileall + 测试全绿 → commit → zip+tzg 打包 `.ref/` → git push（代理 127.0.0.1:7890）→ Python urllib 建 Release（Tag `SeedLinkCleaner_v版本号`，zip + tgz 两资产）。
 
 ## 已完成（近期）
 
+- v1.9.0 辅种刷出流量统计：删除前读取辅种种子累计上传量，事件记录单条流量与累计总量，详情页与仪表板加今日/累计流量卡片，事件表加刷出流量列
 - v1.8.2 监控种子列表标题完整显示（去 40 字符截断），Release 已建
 - v1.8.1 辅种子行去前缀，改橙色文字+缩进区分层级
 - v1.8.0 监控列表重做（全量显示、辅种数量列、刷流下挂辅种子行、去下载器选择）

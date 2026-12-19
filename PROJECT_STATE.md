@@ -3,19 +3,20 @@
 ## 仓库
 
 - 地址：https://github.com/389377616/MoviePilot-Plugins（账号 389377616）
-- 分支：main；HEAD `b61e76a`（v1.8.2 已推送，git push 501b3f2..b61e76a 成功）
-- 最新 Release：`SeedLinkCleaner_v1.8.2`（id=480711048，zip 资产 15091 bytes）
+- 分支：main；HEAD `6ffeb29`（v1.9.0 已推送，git push 2637527..6ffeb29 成功）
+- 最新 Release：`SeedLinkCleaner_v1.9.0`（id=489168790，资产 seedlinkcleaner_v1.9.0.zip 12832 bytes + seedlinkcleaner.tgz 44808 bytes，直链安装 https://github.com/389377616/MoviePilot-Plugins/releases/latest/download/seedlinkcleaner.tgz）
 - 推送链路：git 走代理 `http://127.0.0.1:7890`（remote 已内嵌 PAT；交接文档写的 7897 已失效）；GitHub API/Release 走 Python urllib 走同一代理（PowerShell HTTPS 全断）
 - 本机代理实际监听 7890 端口；GitHub API 未认证会 403 限流，须带 PAT
 
-## 插件现状：SeedLinkCleaner v1.8.2
+## 插件现状：SeedLinkCleaner v1.9.0
 
 - 定位：监控刷流种子（标签含「刷流」）被站点删除的增量行为，自动清理因该刷流种子被 IYUU 自动辅种下载进下载器的辅种种子（标签含「辅种」+ 标题匹配双条件）。
 - 配置项：启用 / 试运行 / 扫描间隔 / 刷流关键词 / 辅种关键词 / 保护未完成 / 删文件 / 通知 / 立即运行一次 / 数据重置（双开关同开=先清后扫）。
-- 详情页：四统计卡片 + 监控种子列表（刷流深色行 + 辅种橙色缩进子行，全量标题不截断）+ 清理事件表 + 配对历史表。
-- 数据结构：watch_states（监控基线）、link_map（配对映射，cross 条目为 dict 含 hash/title/tags）、cross_present（当前在场配对）、events（清理日志）、cross_count。
+- 详情页：今日删除刷流种子 / 今日清理辅种种子 / 今日辅种刷出流量 / 辅种累计刷出流量 / 监控刷流种子 / 监控辅种种子六卡片 + 监控种子列表（刷流深色行 + 辅种橙色缩进子行，全量标题不截断）+ 清理事件表（含刷出流量列）+ 配对历史表。
+- 数据结构：watch_states（监控基线）、link_map（配对映射，cross 条目为 dict 含 hash/title/tags/uploaded）、cross_present（当前在场配对）、events（清理日志，含 cross_uploaded）、cross_count、uploaded_total（累计辅种刷出流量字节）。
+- 辅种刷出流量统计：清理前读取种子累计上传量（qBittorrent info.uploaded），单种子读不到按 0 计；只有真正删除才计入累计（试运行只记录）；数据重置一并清空。
 - 观察映射 30 天自动过期；cross_present 每轮刷新；辅种数量按当前在场统计。
-- 测试：`tests/v3/seedlinkcleaner/test_plugin.py` 20/20 通过（桩模块注入 app.* 宿主依赖）；`python -m compileall plugins.v3/seedlinkcleaner` 通过。
+- 测试：`tests/v3/seedlinkcleaner/test_plugin.py` 25/25 通过（桩模块注入 app.* 宿主依赖）；`python -m compileall plugins.v3/seedlinkcleaner` 通过。
 
 ## 本地环境注意
 
