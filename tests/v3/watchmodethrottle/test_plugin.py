@@ -695,3 +695,30 @@ def test_api_status_and_run_and_log() -> None:
     assert len(logs) == 1 and logs[0].paused == 1
     api = plugin.get_api()
     assert [item["path"] for item in api] == ["/run", "/status", "/log"]
+def test_steady_state_does_not_spam_log():
+    """状态保持时不写宿主日志，但摘要仍要能反映当前状态。"""
+    plugin = WatchModeThrottle()
+    _DownloaderHelper._registry = {"qb": _FakeService("qb", [_FakeTorrent("h1", state="downloading")])}
+    _fresh(plugin, [])
+    before = len(_LOGGER.lines)
+    outputs, _ = _run(plugin, [None] * 6)
+    assert len(_LOGGER.lines) == before, _LOGGER.lines[before:]
+    assert all("状态保持" in out for out in outputs)
+    # 计数封顶，不出现 6/2 这种读数
+    assert "2/2 关" in outputs[-1]
+    assert "6/2" not in outputs[-1]
+
+
+def test_switch_still_logs_and_notification_has_no_latency():
+    """真正切换时照常写日志，通知里不再带延迟。"""
+    plugin = WatchModeThrottle()
+    service = _FakeService("qb", [_FakeTorrent("h1", state="downloading")])
+    _DownloaderHelper._registry = {"qb": service}
+    _fresh(plugin, [], notify=True)
+    before = len(_LOGGER.lines)
+    _run(plugin, [12.0, 12.0])
+    assert len(_LOGGER.lines) > before
+    assert any("进入观影模式" in line for line in _LOGGER.lines[before:])
+    msg = plugin._stub_messages[-1]["text"]
+    assert "ms" not in msg
+    assert "已暂停" in msg

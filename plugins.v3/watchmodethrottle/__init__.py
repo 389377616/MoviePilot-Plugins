@@ -262,7 +262,7 @@ class WatchModeThrottle(_PluginBase):
     plugin_desc = ("按 ping 间隔循环探测家里的机顶盒是否开机，开机时暂停下载器全部任务给观影让带宽，"
                    "关机或待机后自动恢复之前被暂停的任务。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "watchmodethrottle_"
@@ -799,12 +799,16 @@ class WatchModeThrottle(_PluginBase):
         else:
             state["confirm_off"] = int(state.get("confirm_off") or 0) + 1
             state["confirm_on"] = 0
+        # 计数封顶到确认次数，避免长时间空闲时出现 20/2 这种无意义的大数字
+        state["confirm_on"] = min(int(state["confirm_on"]), self._confirm_on)
+        state["confirm_off"] = min(int(state["confirm_off"]), self._confirm_off)
         state["online"] = online
         state["latency_ms"] = round(latency or 0.0, 2)
         state["last_check"] = time.strftime("%Y-%m-%d %H:%M:%S")
         state["target"] = self._host
         viewing = bool(state.get("viewing"))
         lines: List[str] = []
+        quiet = True
         latency_text = f"{latency:.0f} ms" if latency is not None else "无响应"
 
         if not viewing and int(state["confirm_on"]) >= self._confirm_on:
@@ -815,7 +819,8 @@ class WatchModeThrottle(_PluginBase):
             self.__record_switch("空闲", "观影中", latency, paused, 0, dry_run=self._dry_run)
             lines.append(f"检测到机顶盒在线（{latency_text}），进入观影模式："
                          f"{'记录' if self._dry_run else '暂停'} {paused} 个任务")
-            self.__notify("进入观影模式", f"机顶盒 {self._host} 在线（{latency_text}），"
+            quiet = False
+            self.__notify("进入观影模式", f"{'机顶盒在线，' if not self._dry_run else ''}"
                                     f"{'试运行：本应暂停' if self._dry_run else '已暂停'} {paused} 个下载任务。")
         elif viewing and int(state["confirm_off"]) >= self._confirm_off:
             # 判定关机：恢复之前暂停的任务
@@ -825,13 +830,15 @@ class WatchModeThrottle(_PluginBase):
             self.__record_switch("观影中", "空闲", latency, 0, resumed, dry_run=self._dry_run)
             lines.append(f"机顶盒已离线（{latency_text}），退出观影模式："
                          f"{'记录' if self._dry_run else '恢复'} {resumed} 个任务")
-            self.__notify("退出观影模式", f"机顶盒 {self._host} 离线（{latency_text}），"
+            quiet = False
+            self.__notify("退出观影模式", f"{'机顶盒已离线，' if not self._dry_run else ''}"
                                     f"{'试运行：本应恢复' if self._dry_run else '已恢复'} {resumed} 个下载任务。")
         elif viewing and self._pause_new and not self._dry_run:
             # 观影期间新加入的种子也暂停，保证观影体验
             extra = self.__pause_all()
             if extra:
                 lines.append(f"观影期间补暂停新任务 {extra} 个")
+                quiet = False
         else:
             lines.append(f"机顶盒{'在线' if online else '离线'}（{latency_text}），"
                          f"状态保持：{'观影中' if viewing else '空闲'}"
@@ -842,13 +849,15 @@ class WatchModeThrottle(_PluginBase):
                 retried = self.__resume_all()
                 if retried:
                     lines.append(f"重试恢复 {retried} 个上次未恢复成功的任务")
+                    quiet = False
         self.save_data(KEY_STATE, state)
         stats = self.__load_stats()
         stats["last_run"] = time.strftime("%Y-%m-%d %H:%M:%S")
         stats["last_elapsed_ms"] = round((time.time() - started) * 1000, 1)
         self.save_data(KEY_STATS, stats)
         summary = "；".join(lines)
-        if lines:
+        # 状态保持时只更新数据不刷日志，避免机顶盒长期离线 / 未观影时每轮都写一行
+        if lines and not quiet:
             logger.info(f"观影模式限速：{summary}")
         return summary
 
