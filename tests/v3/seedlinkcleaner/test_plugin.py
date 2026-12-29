@@ -686,6 +686,20 @@ def test_orphan_cross_seed_dry_run_records_without_deleting() -> None:
     assert plugin._stub_data.get("uploaded_total", 0) == 0
 
 
+def test_command_name_is_telegram_valid_and_action_kept() -> None:
+    """远程命令名必须符合 Telegram BotCommand 规范（小写字母/数字/下划线），中文描述与 action 不变。"""
+    import re
+
+    commands = SeedLinkCleaner.get_command()
+    assert len(commands) == 1
+    item = commands[0]
+    raw = item["cmd"]
+    assert raw.startswith("/")
+    assert re.fullmatch(r"[a-z][a-z0-9_]{0,31}", raw[1:]), raw
+    assert item["desc"] and len(item["desc"]) <= 256
+    assert item["data"]["action"] == "seedlinkcleaner_run"
+
+
 def main() -> int:
     """以普通脚本方式运行全部测试。"""
     tests = [

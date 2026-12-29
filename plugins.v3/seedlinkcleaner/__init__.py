@@ -223,7 +223,7 @@ class SeedLinkCleaner(_PluginBase):
                    "自动找出因该刷流种子而被 IYUU 自动辅种下载的辅种种子并一并删除，"
                    "避免假做种种子残留与原种被重复下载。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.9.1"
+    plugin_version = "1.9.2"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "seedlinkcleaner_"
@@ -278,7 +278,7 @@ class SeedLinkCleaner(_PluginBase):
         """注册远程命令：立即执行一轮联动清理。"""
         return [
             {
-                "cmd": "/刷流辅种清理",
+                "cmd": "/seedlink_cleaner",
                 "event": EventType.PluginAction,
                 "desc": "立即执行刷流辅种联动清理",
                 "category": "插件命令",

@@ -21,7 +21,7 @@ MoviePilot V3 插件市场 → 自定义插件源 → 添加：
 https://github.com/389377616/MoviePilot-Plugins
 ```
 
-市场中出现「刷流辅种联动清理 v1.9.1」后点击安装。插件要求 MoviePilot `v3.0.0+`。
+市场中出现「刷流辅种联动清理 v1.9.2」后点击安装。插件要求 MoviePilot `v3.0.0+`。
 
 ## 工作原理
 
@@ -102,7 +102,7 @@ https://github.com/389377616/MoviePilot-Plugins
 
 ## 命令与 API
 
-- 远程命令：`/刷流辅种清理` 立即执行一轮联动清理并推送汇总
+- 远程命令：`/seedlink_cleaner` 立即执行一轮联动清理并推送汇总（原中文命令 `/刷流辅种清理` 已停用：Telegram Bot API 要求命令名只能是小写字母、数字、下划线）
 - 插件 API（Bearer 认证，基础路径 `/api/v1/plugin/SeedLinkCleaner`）：
 
 | 方法 | 路径 | 用途 |

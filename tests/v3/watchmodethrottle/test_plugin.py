@@ -722,3 +722,17 @@ def test_switch_still_logs_and_notification_has_no_latency():
     msg = plugin._stub_messages[-1]["text"]
     assert "ms" not in msg
     assert "已暂停" in msg
+
+
+def test_command_name_is_telegram_valid_and_action_kept() -> None:
+    """远程命令名必须符合 Telegram BotCommand 规范（小写字母/数字/下划线），中文描述与 action 不变。"""
+    import re
+
+    commands = WatchModeThrottle.get_command()
+    assert len(commands) == 1
+    item = commands[0]
+    raw = item["cmd"]
+    assert raw.startswith("/")
+    assert re.fullmatch(r"[a-z][a-z0-9_]{0,31}", raw[1:]), raw
+    assert item["desc"] and len(item["desc"]) <= 256
+    assert item["data"]["action"] == "watchmodethrottle_probe"

@@ -262,7 +262,7 @@ class WatchModeThrottle(_PluginBase):
     plugin_desc = ("按 ping 间隔循环探测家里的机顶盒是否开机，开机时暂停下载器全部任务给观影让带宽，"
                    "关机或待机后自动恢复之前被暂停的任务。")
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "389377616"
     author_url = "https://github.com/389377616"
     plugin_config_prefix = "watchmodethrottle_"
@@ -319,7 +319,7 @@ class WatchModeThrottle(_PluginBase):
         """注册远程命令：立即探测一次。"""
         return [
             {
-                "cmd": "/观影模式探测",
+                "cmd": "/watch_mode_probe",
                 "event": EventType.PluginAction,
                 "desc": "立即探测一次机顶盒状态",
                 "category": "插件命令",
